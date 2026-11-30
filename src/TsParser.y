@@ -27,6 +27,7 @@ import qualified Common
 -- *******************
 import Data.List ( map, stripPrefix, isPrefixOf )
 import Data.Map ( empty, fromList )
+import Data.Maybe ( fromMaybe )
 
 }
 
@@ -574,6 +575,8 @@ stmtTry { $1 } |
 stmtFunc { $1 } |
 stmtImport { $1 } |
 stmtExport { $1 } |
+stmtExportDefault { $1 } |
+stmtEmpty { $1 } |
 stmt_property    { $1 } |
 stmtClass        { $1 } |
 stmtReturn       { $1 } |
@@ -617,16 +620,18 @@ stmtExp: 'ExpressionStatement' loc '(' expOrStmtAssign ')' { $4 }
 expOrStmtAssign: exp { Ast.StmtExp $1 } | stmtAssign { $1 }
 
 -- direct translation to dhscanner Ast.StmtTry
+-- `finally` always runs : its statements follow the try body
+-- ( dhscanner.ast has no finally part ) ; `try { } finally { }` has no catch
 stmtTry:
 'TryStatement' loc
 '('
     tryKeyword
     block
-    catchPart
+    optional(catchPart)
     optional(finallyPart)
 ')'
 {
-    Actions.stmtTry $2 $5 $6
+    Actions.stmtTry $2 ($5 ++ fromMaybe [] $7) (fromMaybe [] $6)
 }
 
 -- helpers related to stmtTry
@@ -640,10 +645,12 @@ finallyKeyword block { $2 }
 stmtThrow: 'ThrowStatement' loc '(' throwKeyword exp ')' { Actions.stmtThrow $2 $5 }
 
 -- instrumented as dhscanner Ast.StmtWhile
+-- `for ( await ) ( const x of xs )`
 stmtForOf:
 'ForOfStatement' loc
 '('
     forKeyword
+    optional(awaitKeyword)
     openParenToken
     'VariableDeclarationList' loc
     '('
@@ -658,7 +665,7 @@ stmtForOf:
     stmtOrBlock
 ')'
 {
-    Actions.stmtWhile $2 $16 $18
+    Actions.stmtWhile $2 $17 $19
 }
 
 -- instrumented as dhscanner Ast.StmtWhile
@@ -805,17 +812,19 @@ stmtClass_1:
     Actions.stmtClass $5 $7 []
 }
 
+-- `export default class C ..` : the class is `C`
 stmtClass_2:
 'ClassDeclaration' loc
 '('
+    optional(defaultKeyword)
     classKeyword
     identifier
     optional(generics)
-    optional(extends)
+    optional(heritage)
     possibly_empty_commalistof(stmtPropertyOrMethod)
 ')'
 {
-    Actions.stmtClass $5 $7 $8
+    Actions.stmtClass $6 $8 $9
 }
 
 stmtPropertyOrMethod:
@@ -823,11 +832,13 @@ stmtProperty { $1 } |
 stmtMethod { $1 } |
 stmtRedundantExtraSemicolon { $1 }
 
+-- `public static x?: T = v` / `x!: T`
 stmtProperty:
 'PropertyDeclaration' loc
 '('
+    optional(publicKeyword)
     optional(staticKeyword)
-    identifier optional(questionToken) optional(type_hint) optional(default_value) optional(semicolonToken)
+    identifier optional(choice(questionToken, exclamationToken)) optional(type_hint) optional(default_value) optional(semicolonToken)
 ')'
 {
     Nothing
@@ -835,7 +846,30 @@ stmtProperty:
 
 stmtMethod:
 stmtMethod_1 { $1 } |
-stmtMethod_2 { $1 }
+stmtMethod_2 { $1 } |
+stmtMethod_3 { $1 }
+
+-- a getter / setter is a method of that name
+accessorOpen: 'GetAccessor' loc { $2 } | 'SetAccessor' loc { $2 }
+accessorKeyword: 'GetKeyword' loc '(' ')' { Nothing } | 'SetKeyword' loc '(' ')' { Nothing }
+
+-- class `get x(): T { .. }` / `set x(v) { .. }`
+stmtMethod_3:
+accessorOpen
+'('
+    optional(publicKeyword)
+    optional(staticKeyword)
+    accessorKeyword
+    identifier
+    openParenToken
+    parameters
+    closeParenToken
+    optional(type_hint)
+    block
+')'
+{
+    Actions.stmtMethod $1 $6 $8 $10 (Just $11)
+}
 
 stmtMethod_1:
 'MethodDeclaration' loc
@@ -856,6 +890,7 @@ stmtMethod_1:
 stmtMethod_2:
 'Constructor' loc
 '('
+    optional(publicKeyword)
     optional(constructorKeyword)
     openParenToken
     parameters
@@ -863,15 +898,20 @@ stmtMethod_2:
     optional(block)
 ')'
 {
-    Actions.stmtConstructor $2 $6 $8
+    Actions.stmtConstructor $2 $7 $9
 }
 
 stmtRedundantExtraSemicolon: 'SemicolonClassElement' loc '(' ')' { Nothing }
 
+-- `export default function f( .. )` : the function is `f` ( the `default`
+-- export name is not modeled yet )
+-- `function* g()` : a generator is a function
 stmtFunc:
 'FunctionDeclaration' loc
 '('
+    optional(defaultKeyword)
     functionKeyword
+    optional(asteriskToken)
     identifier
     optional(typeParameters)
     openParenToken
@@ -881,7 +921,7 @@ stmtFunc:
     optional(block)
 ')'
 {
-    Actions.stmtFunc $2 $5 $8 $11
+    Actions.stmtFunc $2 $7 $10 $13
 }
 
 -- helpers related to stmtFunc
@@ -928,6 +968,7 @@ parameterChunk2:
 'Parameter' loc
 '('
     objectBindingPattern
+    optional(default_value)
 ')'
 {
     []
@@ -953,17 +994,22 @@ parameterChunk4:
 'Parameter' loc
 '('
     arrayBindingPattern
+    optional(type_hint)
+    optional(default_value)
 ')'
 {
     []
 }
 
+-- `( { a, b } : T = {} )` : the type is a name or ( normalized by the
+-- front ) `any` ; the pattern's names are not params yet
 parameterChunk5:
 'Parameter' loc
 '('
     objectBindingPattern
     colonToken
-    typeReference
+    choice(typeReference, anyKeyword)
+    optional(default_value)
 ')'
 {
     []
@@ -1506,6 +1552,27 @@ optional(choice(importAttributes, assertClause))
     Actions.stmtImport (getAdditionalRepoInfo $1) $2 $6 $9
 }
 
+-- a stray `;` ( and a file the front reduced to nothing : types only )
+-- instrumented as dhscanner Ast.StmtBlock
+stmtEmpty:
+'EmptyStatement' loc '(' ')'
+{
+    Actions.stmtExport $2
+}
+
+-- `export default <exp>` is the export named `default` :
+-- lowered to `const default = <exp>` ( a lambda becomes a function
+-- named `default`, see `Actions.normalizeVardec` )
+stmtExportDefault:
+'ExportAssignment' loc
+'('
+    'DefaultKeyword' loc '(' ')'
+    exp
+')'
+{
+    Actions.normalizeVardec (Token.VarName (Token.Named "default" $5)) $8
+}
+
 -- instrumented as dhscanner Ast.StmtBlock
 stmtExport:
 'ExportDeclaration' loc
@@ -1525,6 +1592,16 @@ stmtExport:
     asteriskToken
     fromKeyword
     stringLiteral
+')'
+{
+    Actions.stmtExport $2
+}
+|
+-- `export * as ns from 'm'`
+'ExportDeclaration' loc
+'('
+    'NamespaceExport' loc '(' asteriskToken asKeyword identifier ')'
+    exportFrom
 ')'
 {
     Actions.stmtExport $2
@@ -1600,6 +1677,18 @@ bindingElement:
 {
     [Actions.varify $5]
 }
+|
+-- `{ [key]: v = d }` : binds `v`
+'BindingElement' loc
+'('
+    'ComputedPropertyName' loc '(' openBracketToken exp closeBracketToken ')'
+    colonToken
+    identifier
+    optional(default_value)
+')'
+{
+    [Actions.varify $12]
+}
 
 objectBindingPattern:
 'ObjectBindingPattern' loc
@@ -1639,6 +1728,7 @@ arrayBindingElement_1:
 'BindingElement' loc
 '('
     identifier
+    optional(default_value)
 ')'
 {
     [Actions.varify $4]
@@ -1648,6 +1738,7 @@ arrayBindingElement_2:
 'BindingElement' loc
 '('
     objectBindingPattern
+    optional(default_value)
 ')'
 {
     $4
@@ -1657,6 +1748,7 @@ arrayBindingElement_3:
 'BindingElement' loc
 '('
     arrayBindingPattern
+    optional(default_value)
 ')'
 {
     $4
@@ -1682,8 +1774,8 @@ arrayBindingElement_omitted:
 
 decvarLhs:
 identifier optional(type_hint) { [Actions.varify $1] } |
-objectBindingPattern           { $1 } |
-arrayBindingPattern            { $1 }
+objectBindingPattern optional(type_hint) { $1 } |
+arrayBindingPattern optional(type_hint) { $1 }
 
 -- The optional `= exp` tail of a `stmtDecvar`. `firstAssignment` matches the
 -- literal `=` token (its value is discarded); only the initializer flows on.
@@ -1708,6 +1800,7 @@ stmtDecvar:
     Actions.stmtDecvarList $2 $4
 }
 
+-- `extends A` and `implements I, J` both name supers
 extends:
 'HeritageClause' loc
 '('
@@ -1717,6 +1810,18 @@ extends:
 {
     $5
 }
+|
+'HeritageClause' loc
+'('
+    'FirstFutureReservedWord' loc '(' ')'
+    commalistof(type)
+')'
+{
+    $8
+}
+
+-- `class A extends B implements C`
+heritage: commalistof(extends) { concat $1 }
 
 -- instrumented as dhscanner Ast.StmtClass (enum modeled as class of data members, no methods)
 stmtEnum:
@@ -1871,6 +1976,7 @@ expFunctionExpression:
 'FunctionExpression' loc
 '('
     functionKeyword
+    optional(asteriskToken)
     optional(identifier)
     openParenToken
     parameters
@@ -1879,7 +1985,7 @@ expFunctionExpression:
     block
 ')'
 {
-    Actions.expFunctionExpression $2 $7 $10
+    Actions.expFunctionExpression $2 $8 $11
 }
 
 callArg:
@@ -1974,7 +2080,26 @@ greaterThanEqualsToken { Nothing } |
 lessThanEqualsToken  { Nothing } |
 lessThanLessThanToken { Nothing } |
 questionQuestionToken { Nothing } |
-questionQuestionEqualsToken { Nothing }
+questionQuestionEqualsToken { Nothing } |
+-- the other compound assignments ( `-=` .. ) and bitwise / shift operators
+'MinusEqualsToken' loc '(' ')' { Nothing } |
+'AsteriskEqualsToken' loc '(' ')' { Nothing } |
+'SlashEqualsToken' loc '(' ')' { Nothing } |
+'PercentEqualsToken' loc '(' ')' { Nothing } |
+'AmpersandToken' loc '(' ')' { Nothing } |
+'BarToken' loc '(' ')' { Nothing } |
+'CaretToken' loc '(' ')' { Nothing } |
+'AmpersandEqualsToken' loc '(' ')' { Nothing } |
+'BarEqualsToken' loc '(' ')' { Nothing } |
+'CaretEqualsToken' loc '(' ')' { Nothing } |
+'BarBarEqualsToken' loc '(' ')' { Nothing } |
+'AmpersandAmpersandEqualsToken' loc '(' ')' { Nothing } |
+'GreaterThanGreaterThanToken' loc '(' ')' { Nothing } |
+'GreaterThanGreaterThanGreaterThanToken' loc '(' ')' { Nothing } |
+'LessThanLessThanEqualsToken' loc '(' ')' { Nothing } |
+'GreaterThanGreaterThanEqualsToken' loc '(' ')' { Nothing } |
+'GreaterThanGreaterThanGreaterThanEqualsToken' loc '(' ')' { Nothing } |
+'AsteriskAsteriskEqualsToken' loc '(' ')' { Nothing }
 
 -- Equality-token helpers -- collapse strict-vs-loose to a single non-terminal
 -- each ( `==` and `===` -> `eqOp` ; `!=` and `!==` -> `neqOp` ). Return
@@ -2059,6 +2184,17 @@ varField:
 {
     Actions.varField $2 $4 $6
 }
+|
+-- `super.m` : field `m` of the variable `super` ( like `this` )
+'PropertyAccessExpression' loc
+'('
+    'SuperKeyword' loc '(' ')'
+    dotToken
+    identifier
+')'
+{
+    Actions.varField $2 (Actions.expvarify (Token.Named "super" $5)) $9
+}
 
 varSubscript:
 'ElementAccessExpression' loc
@@ -2139,7 +2275,11 @@ fstring:
 
 unary_operator:
 exclamationToken { Nothing } |
-minusToken { Nothing }
+minusToken { Nothing } |
+plusToken { Nothing } |
+'PlusPlusToken' loc '(' ')' { Nothing } |
+'MinusMinusToken' loc '(' ')' { Nothing } |
+'TildeToken' loc '(' ')' { Nothing }
 
 -- ************
 -- *          *
@@ -2259,6 +2399,7 @@ expTernary:
     Actions.expTernary $2 $4 $6 $8
 }
 
+-- object literal method ( `m(x): T { .. }` ) ; the return type is not kept
 stmt_method:
 'MethodDeclaration' loc
 '('
@@ -2266,6 +2407,7 @@ stmt_method:
     openParenToken
     parameters
     closeParenToken
+    optional(type_hint)
     block
 ')'
 {
@@ -2274,7 +2416,7 @@ stmt_method:
         Ast.stmtMethodReturnType = Just (Actions.varify (Token.Named "any" $2)),
         Ast.stmtMethodName = Token.MethodName $4,
         Ast.stmtMethodParams = $6,
-        Ast.stmtMethodBody = $8,
+        Ast.stmtMethodBody = $9,
         Ast.stmtMethodAnnotations = [],
         Ast.stmtMethodLocation = $2,
         Ast.hostingClassName = Token.ClassName (Token.Named "host" $2),
@@ -2310,7 +2452,35 @@ shorthandPropertyAssignment_1:
 }
 
 shorthandPropertyAssignment_2:
-stmt_method { $1 }
+stmt_method { $1 } |
+stmt_accessor { $1 }
+
+-- object literal `get x() { .. }` / `set x(v) { .. }`
+stmt_accessor:
+accessorOpen
+'('
+    accessorKeyword
+    identifier
+    openParenToken
+    parameters
+    closeParenToken
+    optional(type_hint)
+    block
+')'
+{
+    Ast.StmtMethodContent
+    {
+        Ast.stmtMethodReturnType = Just (Actions.varify (Token.Named "any" $1)),
+        Ast.stmtMethodName = Token.MethodName $4,
+        Ast.stmtMethodParams = $6,
+        Ast.stmtMethodBody = $9,
+        Ast.stmtMethodAnnotations = [],
+        Ast.stmtMethodLocation = $1,
+        Ast.hostingClassName = Token.ClassName (Token.Named "host" $1),
+        Ast.hostingClassSupers = [],
+        Ast.hostingClassAnnotations = []
+    }
+}
 
 
 shorthandPropertyAssignment:
