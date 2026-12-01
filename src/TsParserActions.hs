@@ -29,7 +29,8 @@ import Data.Maybe ( fromMaybe, catMaybes, mapMaybe )
 -- and, since the parsers service also runs with -Werror, it fails the
 -- build. Dropped from the import list here; the reference elsewhere in
 -- this module resolves to the Prelude re-export with identical semantics.
-import Data.List ( map, stripPrefix, isPrefixOf )
+import Data.List ( map, stripPrefix, isPrefixOf, find, reverse )
+import qualified System.FilePath.Posix
 import qualified Data.Map
 
 -- ********
@@ -724,38 +725,66 @@ resolvePathAlias (m:rest) imported =
         Just suffix -> (Common.path_mapping_to m) ++ suffix
         Nothing -> resolvePathAlias rest imported
 
-isKnownFilename :: [ String ] -> String -> Bool
-isKnownFilename filenames imported = (imported ++ ".ts") `elem` filenames
+-- | the repo file an extensionless module path stands for, if any
+--   ( `x` -> `x.ts` , `x.tsx` , `x/index.ts` , `x/index.tsx` )
+knownFilename :: [ String ] -> String -> Maybe String
+knownFilename filenames imported = Data.List.find (`elem` filenames) candidates
+    where candidates = [ imported ++ ext | ext <- [ ".ts", ".tsx", "/index.ts", "/index.tsx" ] ]
 
-resolveImportSource :: Common.AdditionalRepoInfo -> String -> Ast.ImportSource
-resolveImportSource repoInfo imported = let
-    aliases = Common.path_mappings repoInfo
+-- | `./x` and `../x` are relative to the importing file's directory :
+--   `a/b/c.ts` importing `../d/e` means `a/d/e` ( repo relative , like filenames )
+relativeTo :: FilePath -> String -> String
+relativeTo importer imported = System.FilePath.Posix.joinPath (collapse [] parts)
+    where
+        parts = System.FilePath.Posix.splitDirectories (System.FilePath.Posix.takeDirectory importer) ++ System.FilePath.Posix.splitDirectories imported
+        collapse acc [] = Data.List.reverse acc
+        collapse acc ("." : rest) = collapse acc rest
+        collapse (a : acc) (".." : rest) | a /= ".." = collapse acc rest
+        collapse acc (p : rest) = collapse (p : acc) rest
+
+isRelativeImport :: String -> Bool
+isRelativeImport i = "./" `isPrefixOf` i || "../" `isPrefixOf` i
+
+resolveImportSource :: Common.AdditionalRepoInfo -> FilePath -> String -> Ast.ImportSource
+resolveImportSource repoInfo importer imported = let
     knownFilenames = Common.filenames repoInfo
-    importedNorm = normalizeImportPath imported
-    resolved = resolvePathAlias aliases importedNorm
-    in resolveImportSource' knownFilenames importedNorm resolved
+    resolved = case isRelativeImport imported of
+        True -> relativeTo importer imported
+        False -> resolvePathAlias (Common.path_mappings repoInfo) imported
+    in case knownFilename knownFilenames resolved of
+        Just f -> Ast.ImportLocal (Ast.ImportLocalFile f)
+        Nothing -> Ast.ImportThirdParty (Ast.ImportThirdPartyContent (normalizeImportPath imported))
 
-resolveImportSource' :: [ String ] -> String -> String -> Ast.ImportSource
-resolveImportSource' knownFilenames importedNorm resolved = case Data.List.isPrefixOf "@" importedNorm of
-    False -> if isKnownFilename knownFilenames importedNorm
-        then Ast.ImportLocal (Ast.ImportLocalFile (importedNorm ++ ".ts"))
-        else Ast.ImportThirdParty (Ast.ImportThirdPartyContent importedNorm)
-    True -> if (resolved /= importedNorm) && (isKnownFilename knownFilenames resolved)
-        then Ast.ImportLocal (Ast.ImportLocalFile (resolved ++ ".ts"))
-        else Ast.ImportThirdParty (Ast.ImportThirdPartyContent importedNorm)
+-- | One name an import clause binds : `{ x }` ( named ) or `x` ( default ).
+data ImportBinding = ImportNamed Token.Named | ImportDefault Token.Named
 
-importify' :: Common.AdditionalRepoInfo -> Token.ConstStr -> Token.Named -> Ast.Stmt
-importify' repoInfo importSource importFromSource = Ast.StmtImport $ Ast.StmtImportContent {
-    Ast.stmtImportSource = resolveImportSource repoInfo (Token.constStrValue importSource),
-    Ast.stmtImportSpecific = Just (Ast.ImportSpecific (Token.content importFromSource)),
-    Ast.stmtImportAlias = Nothing,
-    Ast.stmtImportLocation = Token.location importFromSource
-}
+-- | A 1st party default import is normalized to the form it stands for :
+--
+--     import x from './f'   ==>   import { default as x } from './f'
+--
+-- so the binding names the file's `default` export, whatever local name
+-- the importer picked. A 3rd party default import keeps the local name
+-- as its specific ( `import express from 'express'` -> `express.Router` ).
+importify' :: Common.AdditionalRepoInfo -> Token.ConstStr -> ImportBinding -> Ast.Stmt
+importify' repoInfo importSource binding = let
+    name = case binding of { ImportDefault n -> n; ImportNamed n -> n }
+    importer = Location.filename (Token.location name)
+    src = resolveImportSource repoInfo importer (Token.constStrValue importSource)
+    (specific, alias) = case (binding, src) of
+        (ImportDefault n, Ast.ImportLocal _) -> ("default", Just (Ast.ImportAlias (Token.content n)))
+        (ImportDefault n, _) -> (Token.content n, Nothing)
+        (ImportNamed n, _) -> (Token.content n, Nothing)
+    in Ast.StmtImport $ Ast.StmtImportContent {
+        Ast.stmtImportSource = src,
+        Ast.stmtImportSpecific = Just (Ast.ImportSpecific specific),
+        Ast.stmtImportAlias = alias,
+        Ast.stmtImportLocation = Token.location name
+    }
 
-importify :: Common.AdditionalRepoInfo -> Token.ConstStr -> [ Token.Named ] -> [ Ast.Stmt ]
+importify :: Common.AdditionalRepoInfo -> Token.ConstStr -> [ ImportBinding ] -> [ Ast.Stmt ]
 importify repoInfo = Data.List.map . (importify' repoInfo)
 
-stmtImport :: Common.AdditionalRepoInfo -> Location -> Maybe [Token.Named] -> Token.ConstStr -> Ast.Stmt
+stmtImport :: Common.AdditionalRepoInfo -> Location -> Maybe [ImportBinding] -> Token.ConstStr -> Ast.Stmt
 stmtImport repoInfo loc maybeImports importSource = Ast.StmtBlock $ Ast.StmtBlockContent {
     Ast.stmtBlockContent = importify repoInfo importSource (fromMaybe [] maybeImports),
     Ast.stmtBlockLocation = loc

@@ -1432,11 +1432,12 @@ namedImports:
 importClauseStuff_1:
 namedImports
 {
-    $1
+    Data.List.map Actions.ImportNamed $1
 }
 
+-- the default binding : `import x from './f'`
 importClauseStuff_2:
-identifier { [$1] }
+identifier { [Actions.ImportDefault $1] }
 
 importClauseStuff_3:
 namespaceImport { [] }
