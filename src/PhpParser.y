@@ -208,6 +208,9 @@ import Data.Map ( empty, fromList, toList, Map )
 'Expr_BinaryOp_LogicalAnd' { AlexTokenTag AlexRawToken_Expr_BinaryOp_LogicalAnd _ }
 'attrGroups' { AlexTokenTag AlexRawToken_attrGroups _ }
 'flags' { AlexTokenTag AlexRawToken_flags _ }
+'UnionType' { AlexTokenTag AlexRawToken_UnionType _ }
+'AttributeGroup' { AlexTokenTag AlexRawToken_AttributeGroup _ }
+'Attribute' { AlexTokenTag AlexRawToken_Attribute _ }
 'extends' { AlexTokenTag AlexRawToken_extends _ }
 'implements' { AlexTokenTag AlexRawToken_implements _ }
 'false' { AlexTokenTag AlexRawToken_false _ }
@@ -237,6 +240,7 @@ import Data.Map ( empty, fromList, toList, Map )
 'Expr_BinaryOp_ShiftRight' { AlexTokenTag AlexRawToken_Expr_BinaryOp_ShiftRight _ }
 'Expr_BinaryOp_ShiftLeft' { AlexTokenTag AlexRawToken_Expr_BinaryOp_ShiftLeft _ }
 'Expr_AssignOp_BitwiseXor' { AlexTokenTag AlexRawToken_Expr_AssignOp_BitwiseXor _ }
+'Expr_AssignOp_Coalesce' { AlexTokenTag AlexRawToken_Expr_AssignOp_Coalesce _ }
 'Expr_BinaryOp_BitwiseXor' { AlexTokenTag AlexRawToken_Expr_BinaryOp_BitwiseXor _ }
 'Expr_AssignOp_ShiftRight' { AlexTokenTag AlexRawToken_Expr_AssignOp_ShiftRight _ }
 'Expr_AssignOp_BitwiseAnd' { AlexTokenTag AlexRawToken_Expr_AssignOp_BitwiseAnd _ }
@@ -321,6 +325,9 @@ ID      { tokIDValue $1 } |
 'parts' { "parts"       } |
 'body'  { "body"        } |
 'flags' { "flags"       } |
+'UnionType' { "UnionType" } |
+'AttributeGroup' { "AttributeGroup" } |
+'Attribute' { "Attribute" } |
 'key'   { "key"         } |
 'dim'   { "dim"         } |
 'var'   { "var"         } |
@@ -349,7 +356,50 @@ possibly_empty_arrayof(a): empty_array { [] } | arrayof(a) { $1 }
 -- *********
 stmts: possibly_empty_arrayof(numbered(stmt)) { $1 }
 
-attrGroups: empty_array { Nothing }
+-- `#[A, B(x)] #[C]` : every attribute of every group, in order
+attrGroups: possibly_empty_arrayof(numbered(attributeGroup)) { concat $1 }
+
+attributeGroup: 'AttributeGroup' loc '(' ID ':' arrayof(numbered(attribute)) ')' { $6 }
+
+-- instrumented as dhscanner Ast.ExpCall : `#[Name(args)]` is the call `Name(args)`, like a java annotation
+attribute:
+'Attribute' loc
+'('
+    'name' ':' attributeName
+    'args' ':' possibly_empty_arrayof(numbered(attributeArg))
+')'
+{
+    Ast.ExpCall $ Ast.ExpCallContent
+    {
+        Ast.callee = callify $6,
+        Ast.args = $9,
+        Ast.expCallLocation = $2
+    }
+}
+
+attributeName: Name { $1 } | Name_FullyQualified { $1 }
+
+-- `name: value` is a keyword arg ( java / c# annotations alike ), a plain arg otherwise
+attributeArg:
+'Arg' loc
+'('
+    'name' ':' ornull(identifier)
+    'value' ':' exp
+    'byRef' ':' byRef
+    'unpack' ':' unpack
+')'
+{
+    case $6 of
+    {
+        Nothing -> $9;
+        Just argName -> Ast.ExpKwArg $ Ast.ExpKwArgContent
+        {
+            Ast.expKwArgName = Token.content argName,
+            Ast.expKwArgValue = $9,
+            Ast.expKwArgLocation = $2
+        }
+    }
+}
 
 -- *****************
 -- *               *
@@ -373,7 +423,7 @@ stmt_function:
         Ast.stmtFuncName = Token.FuncName $12,
         Ast.stmtFuncParams = $15,
         Ast.stmtFuncBody = $21,
-        Ast.stmtFuncAnnotations = [],
+        Ast.stmtFuncAnnotations = $6,
         Ast.stmtFuncLocation = $2
     }
 }
@@ -669,7 +719,7 @@ stmt_trait:
         Ast.stmtClassName = Token.ClassName $9,
         Ast.stmtClassSupers = [],
         Ast.stmtClassDataMembers = Ast.DataMembers Data.Map.empty,
-        Ast.stmtClassMethods = Ast.Methods $ Data.Map.fromList $ methodify (Token.ClassName $9) [] $12
+        Ast.stmtClassMethods = Ast.Methods $ Data.Map.fromList $ methodify (Token.ClassName $9) [] $6 $12
     }
 }
 
@@ -894,6 +944,8 @@ type:
 tokenID { Token.Named $1 dummyLoc } |
 identifier { $1 } |
 'NullableType' loc '(' 'type' ':' type ')' { $6 } |
+-- `A|B` : the first member stands for the union ( `?A` above keeps `A` too )
+'UnionType' loc '(' ID ':' arrayof(numbered(type)) ')' { case $6 of { (t:_) -> t; [] -> Token.Named "any" $2 } } |
 'Name_FullyQualified' loc '(' 'name' ':' tokenID ')' { Token.Named $6 $2 } |
 Name { $1 }
 
@@ -913,8 +965,8 @@ variadic: bool { Nothing }
 param:
 'Param' loc
 '('
-    'attrGroups' ':' 'array' '(' ')'
-    'flags' ':' INT
+    'attrGroups' ':' attrGroups
+    'flags' ':' flags
     'type' ':' type
     'byRef' ':' byRef
     'variadic' ':' variadic
@@ -925,10 +977,10 @@ param:
 {
     Ast.Param
     {
-        Ast.paramName = Token.ParamName $ Token.Named $28 $24,
-        Ast.paramNominalType = Just (varme (paramType $14 $24)),
+        Ast.paramName = Token.ParamName $ Token.Named $26 $22,
+        Ast.paramNominalType = Just (varme (paramType $12 $22)),
         paramSerialIdx = 15555,
-        paramAnnotations = []
+        paramAnnotations = $6
     }
 }
 
@@ -943,7 +995,7 @@ returnType: type { $1 }
 stmt_method:
 'Stmt_ClassMethod' loc
 '('
-    'attrGroups' ':' 'array' '(' ')'
+    'attrGroups' ':' attrGroups
     'flags' ':' flags
     'byRef' ':' byRef
     'name' ':' identifier
@@ -955,10 +1007,10 @@ stmt_method:
     Ast.StmtMethod $ Ast.StmtMethodContent
     {
         Ast.stmtMethodReturnType = Just (varme (Token.Named "any" $2)),
-        Ast.stmtMethodName = Token.MethodName $17,
-        Ast.stmtMethodParams = $20,
-        Ast.stmtMethodBody = case $26 of { Nothing -> []; Just _stmts -> _stmts },
-        Ast.stmtMethodAnnotations = [],
+        Ast.stmtMethodName = Token.MethodName $15,
+        Ast.stmtMethodParams = $18,
+        Ast.stmtMethodBody = case $24 of { Nothing -> []; Just _stmts -> _stmts },
+        Ast.stmtMethodAnnotations = $6,
         Ast.stmtMethodLocation = $2,
         Ast.hostingClassName = Token.ClassName (Token.Named "not_a_real_class_name" $2),
         Ast.hostingClassSupers = [],
@@ -969,7 +1021,7 @@ stmt_method:
 stmt_interface:
 'Stmt_Interface' loc
 '('
-    'attrGroups' ':' empty_array
+    'attrGroups' ':' attrGroups
     'name' ':' identifier
     'extends' ':' possibly_empty_arrayof(numbered(Name))
     'stmts' ':' stmts
@@ -980,7 +1032,7 @@ stmt_interface:
         Ast.stmtClassName = Token.ClassName $9,
         Ast.stmtClassSupers = Data.List.map Token.SuperName $12,
         Ast.stmtClassDataMembers = Ast.DataMembers Data.Map.empty,
-        Ast.stmtClassMethods = Ast.Methods $ Data.Map.fromList $ methodify (Token.ClassName $9) (Data.List.map Token.SuperName $12) $15
+        Ast.stmtClassMethods = Ast.Methods $ Data.Map.fromList $ methodify (Token.ClassName $9) (Data.List.map Token.SuperName $12) $6 $15
     }
 } 
 
@@ -1005,7 +1057,7 @@ stmt_class:
         Ast.stmtClassName = Token.ClassName $12,
         Ast.stmtClassSupers = classSupers $15,
         Ast.stmtClassDataMembers = Ast.DataMembers Data.Map.empty,
-        Ast.stmtClassMethods = Ast.Methods $ Data.Map.fromList $ methodify (Token.ClassName $12) (classSupers $15) $21
+        Ast.stmtClassMethods = Ast.Methods $ Data.Map.fromList $ methodify (Token.ClassName $12) (classSupers $15) $6 $21
     }
 } 
 
@@ -1262,7 +1314,9 @@ assign_op:
 'Expr_AssignOp_ShiftRight' { Nothing } |
 'Expr_AssignOp_BitwiseAnd' { Nothing } |
 'Expr_AssignOp_BitwiseOr'  { Nothing } |
-'Expr_AssignOp_BitwiseXor' { Nothing }
+'Expr_AssignOp_BitwiseXor' { Nothing } |
+-- `$x ??= y` : `$x = y` when `$x` is null ( like the other compound ops, lowered as `$x = y` )
+'Expr_AssignOp_Coalesce'  { Nothing }
 
 -- *************
 -- *           *
@@ -1851,7 +1905,8 @@ exp_match:
             Token.content = "<instrumented-switch>",
             Token.location = $2
         },
-        Ast.args = $6:$9
+        Ast.args = $6:$9,
+        Ast.expCallLocation = $2
     }
 }
 
@@ -2505,12 +2560,13 @@ instrumentedNativeFunctions = [
 -- *           *
 -- *************
 -- every method carries its hosting class and that class's supers ( as JavaParserActions.stmtClass' )
-methodify :: Token.ClassName -> [ Token.SuperName ] -> [ Ast.Stmt ] -> [(Token.MethodName, Ast.StmtMethodContent)]
-methodify c supers stmts = catMaybes $ Data.List.map (methodify' c supers) stmts
+-- the class's own attributes annotate each of its methods ( as in java / c# )
+methodify :: Token.ClassName -> [ Token.SuperName ] -> [ Ast.Exp ] -> [ Ast.Stmt ] -> [(Token.MethodName, Ast.StmtMethodContent)]
+methodify c supers annotations stmts = catMaybes $ Data.List.map (methodify' c supers annotations) stmts
 
-methodify' :: Token.ClassName -> [ Token.SuperName ] -> Ast.Stmt -> Maybe (Token.MethodName, Ast.StmtMethodContent)
-methodify' c supers (Ast.StmtMethod m) = Just (Ast.stmtMethodName m, m { Ast.hostingClassName = c, Ast.hostingClassSupers = supers } )
-methodify' _ _ _ = Nothing
+methodify' :: Token.ClassName -> [ Token.SuperName ] -> [ Ast.Exp ] -> Ast.Stmt -> Maybe (Token.MethodName, Ast.StmtMethodContent)
+methodify' c supers annotations (Ast.StmtMethod m) = Just (Ast.stmtMethodName m, m { Ast.hostingClassName = c, Ast.hostingClassSupers = supers, Ast.hostingClassAnnotations = annotations } )
+methodify' _ _ _ _ = Nothing
 
 -- use A\B\C [ as D ] binds C ( or D ) : source A.B , specific C ( as a java import a.b.C )
 useItem :: [ String ] -> Token.Named -> Location -> Ast.StmtImportContent

@@ -192,6 +192,9 @@ import Common
 @Expr_BinaryOp_LogicalAnd = Expr_BinaryOp_LogicalAnd
 @attrGroups = attrGroups
 @flags = flags
+@UnionType = UnionType
+@AttributeGroup = AttributeGroup
+@Attribute = Attribute
 @extends = extends
 @implements = implements
 @false = false
@@ -221,6 +224,7 @@ import Common
 @Expr_BinaryOp_ShiftRight = Expr_BinaryOp_ShiftRight
 @Expr_BinaryOp_ShiftLeft = Expr_BinaryOp_ShiftLeft
 @Expr_AssignOp_BitwiseXor = Expr_AssignOp_BitwiseXor
+@Expr_AssignOp_Coalesce = Expr_AssignOp_Coalesce
 @Expr_BinaryOp_BitwiseXor = Expr_BinaryOp_BitwiseXor
 @Expr_AssignOp_ShiftRight = Expr_AssignOp_ShiftRight
 @Expr_AssignOp_BitwiseAnd = Expr_AssignOp_BitwiseAnd
@@ -446,6 +450,9 @@ tokens :-
 @Expr_BinaryOp_LogicalAnd {lex' AlexRawToken_Expr_BinaryOp_LogicalAnd}
 @attrGroups {lex' AlexRawToken_attrGroups}
 @flags {lex' AlexRawToken_flags}
+@UnionType {lex' AlexRawToken_UnionType}
+@AttributeGroup {lex' AlexRawToken_AttributeGroup}
+@Attribute {lex' AlexRawToken_Attribute}
 @extends {lex' AlexRawToken_extends}
 @implements {lex' AlexRawToken_implements}
 @false {lex' AlexRawToken_false}
@@ -475,6 +482,7 @@ tokens :-
 @Expr_BinaryOp_ShiftRight {lex' AlexRawToken_Expr_BinaryOp_ShiftRight}
 @Expr_BinaryOp_ShiftLeft {lex' AlexRawToken_Expr_BinaryOp_ShiftLeft}
 @Expr_AssignOp_BitwiseXor {lex' AlexRawToken_Expr_AssignOp_BitwiseXor}
+@Expr_AssignOp_Coalesce {lex' AlexRawToken_Expr_AssignOp_Coalesce}
 @Expr_BinaryOp_BitwiseXor {lex' AlexRawToken_Expr_BinaryOp_BitwiseXor}
 @Expr_AssignOp_ShiftRight {lex' AlexRawToken_Expr_AssignOp_ShiftRight}
 @Expr_AssignOp_BitwiseAnd {lex' AlexRawToken_Expr_AssignOp_BitwiseAnd}
@@ -717,6 +725,9 @@ data AlexRawToken
      | AlexRawToken_Expr_BinaryOp_LogicalAnd
      | AlexRawToken_attrGroups
      | AlexRawToken_flags
+     | AlexRawToken_UnionType
+     | AlexRawToken_AttributeGroup
+     | AlexRawToken_Attribute
      | AlexRawToken_extends
      | AlexRawToken_implements
      | AlexRawToken_false
@@ -746,6 +757,7 @@ data AlexRawToken
      | AlexRawToken_Expr_BinaryOp_ShiftRight
      | AlexRawToken_Expr_BinaryOp_ShiftLeft
      | AlexRawToken_Expr_AssignOp_BitwiseXor
+     | AlexRawToken_Expr_AssignOp_Coalesce
      | AlexRawToken_Expr_BinaryOp_BitwiseXor
      | AlexRawToken_Expr_AssignOp_ShiftRight
      | AlexRawToken_Expr_AssignOp_BitwiseAnd
