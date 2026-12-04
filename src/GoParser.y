@@ -61,6 +61,9 @@ import Data.Map ( toList, fromList, empty, Map, filter )
 -- ***************************************************
 %error { parseError }
 
+-- no shift/reduce or reduce/reduce conflicts, ever
+%expect 0
+
 %token 
 
 -- ***************
@@ -95,6 +98,7 @@ import Data.Map ( toList, fromList, empty, Map, filter )
 
 '-'  { AlexTokenTag AlexRawToken_MINUS _ _ }
 '*'  { AlexTokenTag AlexRawToken_TIMES _ _ }
+OTHER_OP { AlexTokenTag AlexRawToken_OTHER_OP _ _ }
 '+'  { AlexTokenTag AlexRawToken_OP_PLUS _ _ }
 '@'  { AlexTokenTag AlexRawToken_AT _ _ }
 '&'  { AlexTokenTag AlexRawToken_ampersand _ _ }
@@ -273,6 +277,23 @@ import Data.Map ( toList, fromList, empty, Map, filter )
 '*ast.CaseClause' { AlexTokenTag AlexRawToken_astCaseClause _ _ }
 '*ast.SwitchStmt' { AlexTokenTag AlexRawToken_astSwitchStmt _ _ }
 'const' { AlexTokenTag AlexRawToken_const _ _ }
+'*ast.Ellipsis' { AlexTokenTag AlexRawToken_astEllipsis _ _ }
+'*ast.ChanType' { AlexTokenTag AlexRawToken_astChanType _ _ }
+'Begin' { AlexTokenTag AlexRawToken_Begin _ _ }
+'Arrow' { AlexTokenTag AlexRawToken_Arrow _ _ }
+'Dir' { AlexTokenTag AlexRawToken_Dir _ _ }
+'*ast.LabeledStmt' { AlexTokenTag AlexRawToken_astLabeledStmt _ _ }
+'Stmt' { AlexTokenTag AlexRawToken_Stmt _ _ }
+'*ast.IndexListExpr' { AlexTokenTag AlexRawToken_astIndexListExpr _ _ }
+'Indices' { AlexTokenTag AlexRawToken_Indices _ _ }
+'*ast.SendStmt' { AlexTokenTag AlexRawToken_astSendStmt _ _ }
+'Chan' { AlexTokenTag AlexRawToken_Chan _ _ }
+'*ast.EmptyStmt' { AlexTokenTag AlexRawToken_astEmptyStmt _ _ }
+'Semicolon' { AlexTokenTag AlexRawToken_Semicolon _ _ }
+'Implicit' { AlexTokenTag AlexRawToken_Implicit _ _ }
+'true' { AlexTokenTag AlexRawToken_true _ _ }
+'GoVersion' { AlexTokenTag AlexRawToken_GoVersion _ _ }
+'ValueEnd' { AlexTokenTag AlexRawToken_ValueEnd _ _ }
 -- last keywords first part
 
 -- ************
@@ -339,13 +360,14 @@ program:
     'Doc' ':' 'nil'
     'Package' ':' filename ':' location
     'Name' ':' identifier 
-    'Decls' ':' stmts
+    'Decls' ':' orempty(stmts)
     'FileStart' ':' filename ':' location
     'FileEnd' ':' filename ':' location
-    'Scope' ':' scope
-    'Imports' ':' imports
-    'Unresolved' ':' unresolved
+    'Scope' ':' ornull(scope)
+    'Imports' ':' ornull(imports)
+    'Unresolved' ':' ornull(unresolved)
     'Comments' ':' 'nil'
+    optional(go_version)
 '}'
 {
     Ast.Root
@@ -354,6 +376,12 @@ program:
         Ast.stmts = $16
     }
 }
+
+-- go >= 1.21 prints the file's //go:build version
+go_version: 'GoVersion' ':' QUOTED_ID { Nothing }
+
+-- go >= 1.26 prints the end of a literal
+value_end: 'ValueEnd' ':' filename_location { Nothing }
 
 scope_object: QUOTED_ID ':' '*' '(' 'obj' '@' INT ')' { Nothing }
 
@@ -399,7 +427,8 @@ tokenID:
 'nil'    { "null"   } |
 'type'   { "type"   } |
 'const'  { "const"  } |
-'func'   { "func"   }
+'func'   { "func"   } |
+ID       { "id"     }
 
 stmts:
 '[' ']' 'ast.Decl' '(' 'len' '=' INT ')'
@@ -456,15 +485,16 @@ exp_str:
 '*ast.BasicLit'
 '{'
     'ValuePos' ':' filename ':' location
+    optional(value_end)
     'Kind' ':' 'STRING'
     'Value' ':' QUOTED_ID
 '}'
 {
     Token.ConstStr
     {
-        Token.constStrValue = tokIDValue $13,
+        Token.constStrValue = tokIDValue $14,
         Token.constStrLocation = $7 {
-            Location.colEnd = 2 + (Location.colEnd $7) + (fromIntegral (length (tokIDValue $13)))
+            Location.colEnd = 2 + (Location.colEnd $7) + (fromIntegral (length (tokIDValue $14)))
         }
     }
 }
@@ -473,6 +503,7 @@ exp_int:
 '*ast.BasicLit'
 '{'
     'ValuePos' ':' filename ':' location
+    optional(value_end)
     'Kind' ':' 'INT'
     'Value' ':' QUOTED_ID
 '}'
@@ -484,19 +515,31 @@ exp_int:
     }
 }
 
+exp_other_lit:
+'*ast.BasicLit'
+'{'
+    'ValuePos' ':' filename ':' location
+    optional(value_end)
+    'Kind' ':' ID
+    'Value' ':' QUOTED_ID
+'}'
+{
+    Ast.ExpStr $ Ast.ExpStrContent $ Token.ConstStr (tokIDValue $14) $7
+}
+
 exp_call:
 '*ast.CallExpr'
 '{'
     'Fun' ':' exp
     'Lparen' ':' filename ':' location
     'Args' ':' orempty(values)
-    'Ellipsis' ':' '-'
+    'Ellipsis' ':' ordash(filename_location)
     'Rparen' ':' filename ':' location
 '}'
 {
     let loc = case (startloc $5) of { Nothing -> $10; Just l -> l } in Ast.ExpCall $ Ast.ExpCallContent
     {
-        Ast.callee = $5,
+        Ast.callee = withoutTypeArgs $5,
         Ast.args = $13,
         Ast.expCallLocation = loc {
             Location.lineEnd = Location.lineEnd $21,
@@ -577,7 +620,8 @@ operator:
 '<=' { Nothing } |
 '==' { Nothing } |
 '!=' { Nothing } |
-'range' { Nothing }
+'range' { Nothing } |
+OTHER_OP { Nothing }
 
 exp_binop:
 '*ast.BinaryExpr'
@@ -708,8 +752,8 @@ exp_slice:
     'Lbrack' ':' filename ':' location
     'Low' ':' ornull(exp)
     'High' ':' ornull(exp)
-    'Max' ':' 'nil'
-    'Slice3' ':' 'false'
+    'Max' ':' ornull(exp)
+    'Slice3' ':' bool
     'Rbrack' ':' filename ':' location
 '}'
 {
@@ -720,11 +764,56 @@ exp_array:
 '*ast.ArrayType'
 '{'
     'Lbrack' ':' filename ':' location
-    'Len' ':' 'nil'
+    'Len' ':' ornull(exp)
     'Elt' ':' exp
 '}'
 {
     $13
+}
+
+bool: 'false' { False } | 'true' { True }
+
+-- variadic param type ...T is T ( [...]T has no Elt )
+exp_ellipsis:
+'*ast.Ellipsis'
+'{'
+    'Ellipsis' ':' filename_location
+    'Elt' ':' ornull(exp)
+'}'
+{
+    case $8 of { Just e -> e; Nothing -> Ast.ExpNull $ Ast.ExpNullContent $ Token.ConstNull $5 }
+}
+
+exp_chantype:
+'*ast.ChanType'
+'{'
+    'Begin' ':' filename_location
+    'Arrow' ':' ordash(filename_location)
+    'Dir' ':' INT
+    'Value' ':' exp
+'}'
+{
+    $14
+}
+
+-- f[T1, T2] : a generic instantiation is f
+exp_index_list:
+'*ast.IndexListExpr'
+'{'
+    'X' ':' exp
+    'Lbrack' ':' filename_location
+    'Indices' ':' values
+    'Rbrack' ':' filename_location
+'}'
+{
+    $5
+}
+
+-- a func type used as a type ( a param of func type, a method of an interface )
+exp_functype:
+type_func
+{
+    Ast.ExpNull $ Ast.ExpNullContent $ Token.ConstNull (fst (fst $1))
 }
 
 exp_paren:
@@ -808,7 +897,12 @@ exp_lambda { $1 } |
 exp_array { $1 } |
 exp_struct { $1 } |
 exp_interface { $1 } |
-exp_ty_assert { $1 }
+exp_ty_assert { $1 } |
+exp_other_lit { $1 } |
+exp_ellipsis { $1 } |
+exp_chantype { $1 } |
+exp_index_list { $1 } |
+exp_functype { $1 }
 
 stmt_import:
 '*ast.ImportSpec'
@@ -872,152 +966,41 @@ stmt_decvar:
     }
 }
 
-field_1:
-'*ast.Field'
-'{'
-    'Doc' ':' 'nil'
-    'Names' ':' names
-    'Type' ':' exp
-    'Tag' ':' ornull(exp_str)
-    'Comment' ':' 'nil'
-'}'
-{
-    paramify (nameExp $11) $8
-}
-
-field_2:
-'*ast.Field'
-'{'
-    'Doc' ':' 'nil'
-    'Names' ':' 'nil'
-    'Type' ':' exp
-    'Tag' ':' ornull(exp_str)
-    'Comment' ':' 'nil'
-'}'
-{
-    [Ast.Param {
-        Ast.paramName = Token.ParamName (Token.Named "_" (Location "" 1 1 1 1)),
-        Ast.paramNominalType = nameExp $11,
-        Ast.paramSerialIdx = 0,
-        Ast.paramAnnotations = []
-    }]
-}
-
-field_3:
-'*ast.Field'
-'{'
-    'Doc' ':' 'nil'
-    'Names' ':' names
-    'Type' ':' type_func
-    'Tag' ':' ornull(exp_str)
-    'Comment' ':' 'nil'
-'}'
-{
-    []
-}
-
-old_field:
-field_1 { $1 } |
-field_2 { $1 } |
-field_3 { $1 }
-
-numbered_field:
-INT ':' old_field { $3 }
-
-numbered_fields:
-numbered_field { $1 } |
-numbered_field numbered_fields { $1 ++ $2 }
-
-fields_list: '[' ']' '*ast.Field' '(' 'len' '=' INT ')'
-'{'
-    numbered_fields
-'}'
-{
-    $10
-} | 'nil' { [] }
-
-filename_location: filename ':' location { $3 }
-
-old_fields:
-'*ast.FieldList'
-'{'
-    'Opening' ':' ordash(filename_location)
-    'List' ':' fields_list
-    'Closing' ':' ordash(filename_location)
-'}'
-{
-    $8
-}
-
-type_array:
-'*ast.ArrayType'
-'{'
-    'Lbrack' ':' filename_location
-    'Len' ':' 'nil'
-    'Elt' ':' var
-'}'
-{
-    $11
-}
-
-func_type:
-'*ast.FuncType'
-'{'
-    'Func' ':' '-'
-    'TypeParams' ':' 'nil'
-    'Params' ':' fields
-    'Results' ':' 'nil'
-'}'
-{
-    Ast.VarSimple $ Ast.VarSimpleContent $ Token.VarName $ Token.Named "LOLO" dummyLoc
-}
-
-map_type:
-'*ast.MapType'
-'{'
-    'Map' ':' filename_location
-    'Key' ':' var
-    'Value' ':' var
-'}'
-{
-    $8
-}
-
-type:
-var { $1 } |
-type_array { $1 } |
-func_type { $1 } |
-map_type { $1 }
-
+-- a field : ( names, type, tag ) ; no names = embedded / anonymous
 field:
 '*ast.Field'
 '{'
     'Doc' ':' 'nil'
     'Names' ':' ornull(names)
-    'Type' ':' type
+    'Type' ':' exp
     'Tag' ':' ornull(exp_str)
     'Comment' ':' 'nil'
 '}'
 {
-    let names = case $8 of { Just n' -> n'; _ -> [] } in [
-        (name, $11, jsonme $14) | name <- names
-    ]
+    ($8, $11, $14)
 }
 
-field_list_new:
+field_list:
 '[' ']' '*ast.Field' '(' 'len' '=' INT ')'
 '{'
-    listof(numbered(field))
+    listof(numbered(field_or_ref))
 '}'
 {
-    concat $10
+    catMaybes $10
 }
+
+-- a type param's field is printed first by its object ( see object_decl )
+field_or_ref:
+field { Just $1 } |
+'*' '(' 'obj' '@' INT ')' { Nothing }
+
+filename_location: filename ':' location { $3 }
 
 fields:
 '*ast.FieldList'
 '{'
     'Opening' ':' ordash(filename_location)
-    'List' ':' ornull(field_list_new)
+    'List' ':' ornull(field_list)
     'Closing' ':' ordash(filename_location)
 '}'
 {
@@ -1039,7 +1022,7 @@ exp_struct:
             Token.content = "structify",
             Token.location = $7
         },
-        Ast.args = [ fieldme x y z | (x,y,z) <- $10 ],
+        Ast.args = [ fieldme x y z | (x,y,z) <- structFieldsFrom $10 ],
         Ast.expCallLocation = $7
     }
 }
@@ -1049,8 +1032,8 @@ stmt_class:
 '{'
     'Doc' ':' 'nil'
     'Name' ':' identifier
-    'TypeParams' ':' 'nil'
-    'Assign' ':' '-'
+    'TypeParams' ':' ornull(fields)
+    'Assign' ':' ordash(filename_location)
     'Type' ':' exp
     'Comment' ':' 'nil'
 '}'
@@ -1064,59 +1047,20 @@ stmt_class:
     }
 }
 
-stmt_functype:
-'*ast.TypeSpec'
-'{'
-    'Doc' ':' 'nil'
-    'Name' ':' identifier
-    'TypeParams' ':' 'nil'
-    'Assign' ':' '-'
-    'Type' ':' type_func
-    'Comment' ':' 'nil'
-'}'
-{
-    Ast.StmtVardec $ Ast.StmtVardecContent {
-        Ast.stmtVardecName = Token.VarName $8,
-        Ast.stmtVardecNominalType = Just (varme (Token.Named "any" (Token.location $8))),
-        Ast.stmtVardecInitValue = Nothing,
-        Ast.stmtVardecLocation = Token.location $8
-    }
-}
-
 stmt_type:
-stmt_class { $1 } |
-stmt_functype { $1 }
-
-type_func_1:
-'*ast.FuncType'
-'{'
-    'Func' ':' filename ':' location
-    'TypeParams' ':' 'nil'
-    'Params' ':' old_fields
-    'Results' ':' ornull(old_fields)
-'}'
-{
-    let returnType = case $16 of {
-        Just (p:_) -> Token.Named "any" $7;
-        _ -> Token.Named "any" $7
-    } in (($7,$13),returnType)
-}
-
-type_func_2:
-'*ast.FuncType'
-'{'
-    'Func' ':' '-'
-    'TypeParams' ':' 'nil'
-    'Params' ':' old_fields
-    'Results' ':' ornull(old_fields)
-'}'
-{
-    ((dummyLoc,$11), Token.Named "any" dummyLoc)
-}
+stmt_class { $1 }
 
 type_func:
-type_func_1 { $1 } |
-type_func_2 { $1 }
+'*ast.FuncType'
+'{'
+    'Func' ':' ordash(filename_location)
+    'TypeParams' ':' ornull(fields)
+    'Params' ':' fields
+    'Results' ':' ornull(fields)
+'}'
+{
+    let loc = case $5 of { Just l -> l; Nothing -> dummyLoc } in ((loc, paramsFromFields $11), resultType $14)
+}
 
 block_stmts:
 '[' ']' 'ast.Stmt' '(' 'len' '=' INT ')'
@@ -1138,7 +1082,7 @@ stmt_block:
     Ast.StmtBlock $ Ast.StmtBlockContent (case $10 of { Just l -> l; _ -> [] }) $7
 }
 
-classes: old_fields { $1 }
+classes: fields { paramsFromFields $1 }
 
 stmt_func:
 '*ast.FuncDecl'
@@ -1147,28 +1091,28 @@ stmt_func:
     'Recv' ':' orempty(classes)
     'Name' ':' identifier
     'Type' ':' type_func
-    'Body' ':' stmt
+    'Body' ':' ornull(stmt)
 '}'
 {
     case $8 of
         [] -> Ast.StmtFunc $ Ast.StmtFuncContent
               {
-                  Ast.stmtFuncReturnType = Nothing,
+                  Ast.stmtFuncReturnType = snd $14,
                   Ast.stmtFuncName = Token.FuncName $11,
                   Ast.stmtFuncParams = snd (fst $14),
-                  Ast.stmtFuncBody = [$17],
+                  Ast.stmtFuncBody = maybeToList $17,
                   Ast.stmtFuncAnnotations = [],
                   Ast.stmtFuncLocation = Token.location $11 
               }
         (p:_) -> Ast.StmtMethod $ Ast.StmtMethodContent
                  {
-                     Ast.stmtMethodReturnType = Nothing,
+                     Ast.stmtMethodReturnType = snd $14,
                      Ast.stmtMethodName = Token.MethodName $11,
-                     Ast.stmtMethodParams = [p] ++ (snd (fst $14)),
-                     Ast.stmtMethodBody = [$17],
+                     Ast.stmtMethodParams = [selfParam p] ++ (snd (fst $14)),
+                     Ast.stmtMethodBody = receiverBinding p ++ maybeToList $17,
                      Ast.stmtMethodAnnotations = [],
                      Ast.stmtMethodLocation = Token.location $11,
-                     Ast.hostingClassName = Token.ClassName $11,
+                     Ast.hostingClassName = receiverClass $11 p,
                      Ast.hostingClassSupers = [],
                      Ast.hostingClassAnnotations = []
                  }
@@ -1220,11 +1164,7 @@ stmt_assign:
     'Rhs' ':' '[' ']' 'ast.Expr' '(' 'len' '=' INT ')' '{' numbered_exps '}'
 '}'
 {
-    Ast.StmtAssign $ Ast.StmtAssignContent
-    {
-        Ast.stmtAssignLhs = fst $14,
-        Ast.stmtAssignRhs = case $35 of { [] -> Ast.ExpNull (Ast.ExpNullContent (Token.ConstNull $20)); (e:_) -> e }
-    }
+    tupleAssign $20 ((fst $14):(snd $14)) $35
 }
 
 stmt_exp:
@@ -1294,7 +1234,7 @@ stmt_continue:
 '{'
     'TokPos' ':' filename ':' location
     'Tok' ':' 'continue'
-    'Label' ':' 'nil'
+    'Label' ':' ornull(identifier)
 '}'
 {
     Ast.StmtContinue $ Ast.StmtContinueContent $7
@@ -1305,12 +1245,57 @@ stmt_break:
 '{'
     'TokPos' ':' filename ':' location
     'Tok' ':' 'break'
-    'Label' ':' 'nil'
+    'Label' ':' ornull(identifier)
 '}'
 {
     Ast.StmtContinue $ Ast.StmtContinueContent $7
 }
 
+
+-- goto / fallthrough
+stmt_branch_other:
+'*ast.BranchStmt'
+'{'
+    'TokPos' ':' filename ':' location
+    'Tok' ':' ID
+    'Label' ':' ornull(identifier)
+'}'
+{
+    Ast.StmtBlock $ Ast.StmtBlockContent [] $7
+}
+
+stmt_labeled:
+'*ast.LabeledStmt'
+'{'
+    'Label' ':' identifier
+    'Colon' ':' filename_location
+    'Stmt' ':' stmt
+'}'
+{
+    $11
+}
+
+-- ch <- v
+stmt_send:
+'*ast.SendStmt'
+'{'
+    'Chan' ':' exp
+    'Arrow' ':' filename_location
+    'Value' ':' exp
+'}'
+{
+    Ast.StmtExp $11
+}
+
+stmt_empty:
+'*ast.EmptyStmt'
+'{'
+    'Semicolon' ':' filename_location
+    'Implicit' ':' bool
+'}'
+{
+    Ast.StmtBlock $ Ast.StmtBlockContent [] $5
+}
 
 stmt_switch:
 '*ast.SelectStmt'
@@ -1326,12 +1311,12 @@ stmt_case:
 '*ast.CommClause'
 '{'
     'Case' ':' filename ':' location
-    'Comm' ':' stmt
+    'Comm' ':' ornull(stmt)
     'Colon' ':' filename ':' location
-    'Body' ':' stmts
+    'Body' ':' orempty(stmts)
 '}'
 {
-    Ast.StmtBlock $ Ast.StmtBlockContent $18 $7
+    Ast.StmtBlock $ Ast.StmtBlockContent (maybeToList $10 ++ $18) $7
 }
 
 stmt_go:
@@ -1347,22 +1332,23 @@ stmt_go:
 
 range_stmt_token:
 ':=' { Nothing } |
-'='  { Nothing }
+'='  { Nothing } |
+ID   { Nothing }
 
 stmt_range:
 '*ast.RangeStmt'
 '{'
     'For' ':' filename ':' location
-    'Key' ':' identifier
+    'Key' ':' ornull(exp)
     'Value' ':' ornull(exp)
-    'TokPos' ':' filename ':' location
+    'TokPos' ':' ordash(filename_location)
     'Tok' ':' range_stmt_token
     'Range' ':' filename ':' location
     'X' ':' exp
     'Body' ':' stmt
 '}'
 {
-    $32
+    rangeStmt $7 (catMaybes [$10, $13]) $27 $30
 }
 
 stmt_defer:
@@ -1379,12 +1365,12 @@ stmt_switch2:
 '*ast.TypeSwitchStmt'
 '{'
     'Switch' ':' filename ':' location
-    'Init' ':' 'nil'
+    'Init' ':' ornull(stmt)
     'Assign' ':' stmt
     'Body' ':' stmt
 '}'
 {
-    $13
+    Ast.StmtBlock $ Ast.StmtBlockContent (maybeToList $10 ++ [$13, $16]) $7
 }
 
 exprs:
@@ -1402,7 +1388,7 @@ stmt_caseclause:
     'Case' ':' filename ':' location
     'List' ':' ornull(exprs)
     'Colon' ':' filename ':' location
-    'Body' ':' stmts
+    'Body' ':' orempty(stmts)
 '}'
 {
     Ast.StmtBlock $ Ast.StmtBlockContent {
@@ -1415,12 +1401,12 @@ stmt_switch3:
 '*ast.SwitchStmt'
 '{'
     'Switch' ':' filename ':' location
-    'Init' ':' 'nil'
-    'Tag' ':' identifier
+    'Init' ':' ornull(stmt)
+    'Tag' ':' ornull(exp)
     'Body' ':' stmt
 '}'
 {
-    $16
+    Ast.StmtBlock $ Ast.StmtBlockContent (maybeToList $10 ++ map Ast.StmtExp (maybeToList $13) ++ [$16]) $7
 }
 
 stmt:
@@ -1447,6 +1433,10 @@ stmt_return  { $1 } |
 stmt_decl    { $1 } |
 stmt_continue { $1 } |
 stmt_break { $1 } |
+stmt_branch_other { $1 } |
+stmt_labeled { $1 } |
+stmt_send { $1 } |
+stmt_empty { $1 } |
 stmt_decvar  { $1 }
 
 numbered_stmt:
@@ -1464,7 +1454,7 @@ object_1:
 '{'
     'Kind' ':' tokenID
     'Name' ':' QUOTED_ID
-    'Decl' ':' stmt
+    'Decl' ':' object_decl
     'Data' ':' objectdata
     'Type' ':' tokenID
 '}'
@@ -1473,6 +1463,8 @@ object_1:
 }
 
 object_2: '*' '(' 'obj' '@' INT ')' { Nothing }
+
+object_decl: stmt { Nothing } | field { Nothing }
 
 object:
 object_1 { $1 } |
@@ -1708,11 +1700,102 @@ vardecify'' name names t = [ Ast.StmtVardec $ Ast.StmtVardecContent {
 }]
 
 vardecify :: [ Token.Named ] -> [ Ast.Exp ] -> Maybe Exp -> [ Ast.Stmt ]
-vardeicfy [] [] _ = []
-vardecify _ [] Nothing = []
-vardecify (name:names) [] (Just (Ast.ExpVar (Ast.ExpVarContent (Ast.VarSimple (Ast.VarSimpleContent (Token.VarName t)))))) = vardecify'' name names t
-vardecify (name:names) [] _ = []
-vardecify (name:names) (exp:exps) e = (vardecify' name exp):(vardeicfy names exps e)
+vardecify names [] t = [ vardec n (t >>= typeOf) | n <- names ]
+vardecify names exps _ = unblock (tupleAssign (Token.location (head names)) (map varme names) exps)
+
+vardec :: Token.Named -> Maybe Ast.Var -> Ast.Stmt
+vardec name t = Ast.StmtVardec $ Ast.StmtVardecContent {
+    Ast.stmtVardecName = Token.VarName name,
+    Ast.stmtVardecNominalType = t,
+    Ast.stmtVardecInitValue = Nothing,
+    Ast.stmtVardecLocation = Token.location name
+}
+
+unblock :: Ast.Stmt -> [ Ast.Stmt ]
+unblock (Ast.StmtBlock (Ast.StmtBlockContent stmts _)) = stmts
+unblock s = [ s ]
+
+assign :: Ast.Var -> Ast.Exp -> Ast.Stmt
+assign v e = Ast.StmtAssign $ Ast.StmtAssignContent { Ast.stmtAssignLhs = v, Ast.stmtAssignRhs = e }
+
+isBlank :: Ast.Var -> Bool
+isBlank (Ast.VarSimple (Ast.VarSimpleContent (Token.VarName (Token.Named "_" _)))) = True
+isBlank _ = False
+
+-- | a, b := x, y : pairwise ; a, b := f() : one temporary gets f() , every lhs gets
+-- the temporary ( the element index is dropped, no flow is lost ) ; _ is skipped
+tupleAssign :: Location -> [ Ast.Var ] -> [ Ast.Exp ] -> Ast.Stmt
+tupleAssign loc lhs rhs
+    | length lhs == length rhs = block loc [ assign v e | (v, e) <- zip lhs rhs, not (isBlank v) ] (map Ast.StmtExp [ e | (v, e) <- zip lhs rhs, isBlank v ])
+    | otherwise = case (Prelude.filter (not . isBlank) lhs, rhs) of
+        ([], es) -> block loc [] (map Ast.StmtExp es)
+        ([v], (e:_)) -> assign v e
+        (vs, (e:_)) -> let tmp = varme (Token.Named ("tuple_" ++ show (Location.lineStart loc) ++ "_" ++ show (Location.colStart loc)) loc)
+                       in block loc (assign tmp e : [ assign v (Ast.ExpVar (Ast.ExpVarContent tmp)) | v <- vs ]) []
+        (_, []) -> block loc [] []
+    where
+        block l assigns rest = case assigns ++ rest of { [ s ] -> s; ss -> Ast.StmtBlock (Ast.StmtBlockContent ss l) }
+
+-- | for k, v := range x { body } : k and v get <dhscanner-instrumentation>[iterate-over](x)
+rangeStmt :: Location -> [ Ast.Exp ] -> Ast.Exp -> Ast.Stmt -> Ast.Stmt
+rangeStmt loc targets x body = Ast.StmtBlock $ Ast.StmtBlockContent ([ assign v (iterateOver loc x) | Ast.ExpVar (Ast.ExpVarContent v) <- targets, not (isBlank v) ] ++ [ loop ]) loc
+    where loop = Ast.StmtWhile $ Ast.StmtWhileContent { Ast.stmtWhileCond = x, Ast.stmtWhileBody = [ body ], Ast.stmtWhileLocation = loc }
+
+iterateOver :: Location -> Ast.Exp -> Ast.Exp
+iterateOver loc x = Ast.ExpCall $ Ast.ExpCallContent {
+    Ast.callee = Ast.ExpVar $ Ast.ExpVarContent $ varme (Token.Named "<dhscanner-instrumentation>[iterate-over]" loc),
+    Ast.args = [ x ],
+    Ast.expCallLocation = loc
+}
+
+-- | the type a type expression names : *T is T, T[A] / pkg.T[A, B] is T / pkg.T
+typeOf :: Ast.Exp -> Maybe Ast.Var
+typeOf (Ast.ExpVar (Ast.ExpVarContent (Ast.VarSubscript s))) = typeOf (Ast.varSubscriptLhs s)
+typeOf (Ast.ExpVar (Ast.ExpVarContent v)) = Just v
+typeOf _ = Nothing
+
+-- | f[T](x) calls f
+withoutTypeArgs :: Ast.Exp -> Ast.Exp
+withoutTypeArgs (Ast.ExpVar (Ast.ExpVarContent (Ast.VarSubscript s))) = withoutTypeArgs (Ast.varSubscriptLhs s)
+withoutTypeArgs e = e
+
+type Field = (Maybe [ Token.Named ], Ast.Exp, Maybe Token.ConstStr)
+
+-- | func f() (T, error) returns T : the first result's type
+resultType :: Maybe [ Field ] -> Maybe Ast.Var
+resultType (Just ((_, t, _):_)) = typeOf t
+resultType _ = Nothing
+
+-- | the receiver is param 0 named self ( as python's , a call's args leave it
+-- out ) ; its own name is bound to self first thing : func (r *T) m() { r := self ; .. }
+selfParam :: Ast.Param -> Ast.Param
+selfParam p = p { Ast.paramName = Token.ParamName (Token.Named "self" (Token.location (Token.getParamNameToken (Ast.paramName p)))) }
+
+receiverBinding :: Ast.Param -> [ Ast.Stmt ]
+receiverBinding p = case Token.getParamNameToken (Ast.paramName p) of
+    Token.Named "_" _ -> []
+    name -> [ assign (varme name) (Ast.ExpVar (Ast.ExpVarContent (varme (Token.Named "self" (Token.location name))))) ]
+
+-- | func (r *T) m() is a method of T ( the receiver's type, without * and type args )
+receiverClass :: Token.Named -> Ast.Param -> Token.ClassName
+receiverClass _ (Ast.Param _ (Just (Ast.VarSimple (Ast.VarSimpleContent (Token.VarName t)))) _ _) = Token.ClassName t
+receiverClass method _ = Token.ClassName method
+
+paramsFromFields :: [ Field ] -> [ Ast.Param ]
+paramsFromFields = concatMap paramsFromField
+
+paramsFromField :: Field -> [ Ast.Param ]
+paramsFromField (Nothing, t, _) = [ Ast.Param {
+    Ast.paramName = Token.ParamName (Token.Named "_" (Location "" 1 1 1 1)),
+    Ast.paramNominalType = typeOf t,
+    Ast.paramSerialIdx = 0,
+    Ast.paramAnnotations = []
+} ]
+paramsFromField (Just names, t, _) = paramify (typeOf t) names
+
+structFieldsFrom :: [ Field ] -> [ (Token.Named, Ast.Var, Token.Named) ]
+structFieldsFrom fs = [ (name, typeOrAny name t, jsonme tag) | (Just names, t, tag) <- fs, name <- names ]
+    where typeOrAny name t = fromMaybe (varme (Token.Named "any" (Token.location name))) (typeOf t)
 
 getLastSegment :: String -> String
 getLastSegment = last . splitOn "/"

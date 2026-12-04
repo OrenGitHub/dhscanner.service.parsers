@@ -23,6 +23,7 @@ import Text.Read (readMaybe)
 import Data.Time
 import Yesod.Core.Types
 import System.Log.FastLogger
+import System.Environment ( lookupEnv )
 import Network.Wai.Handler.Warp
 import qualified Data.Text as T
 import qualified Data.ByteString.Char8 as BS8
@@ -221,4 +222,5 @@ logWithoutSource levelText loggerSetValue msg = do
 main :: IO ()
 main = do
     waiApp <- toWaiAppPlain App
-    run 3000 $ defaultMiddlewaresNoLogging waiApp
+    port <- maybe 3000 read <$> lookupEnv "PORT"
+    run port $ defaultMiddlewaresNoLogging waiApp

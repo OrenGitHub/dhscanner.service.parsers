@@ -51,6 +51,7 @@ import Common
 
 @MINUS = \-
 @TIMES = \*
+@OTHER_OP = "<" | "/" | "%" | "<<" | ">>" | "^" | "&^" | "--" | "-=" | "*=" | "/=" | "%=" | "|=" | "&=" | "^=" | "<<=" | ">>=" | "&^=" | "~"
 
 -- ************
 -- *          *
@@ -229,6 +230,23 @@ import Common
 @astCaseClause = "*ast.CaseClause"
 @astSwitchStmt = "*ast.SwitchStmt"
 @const = const
+@astEllipsis = "*ast.Ellipsis"
+@astChanType = "*ast.ChanType"
+@Begin = Begin
+@Arrow = Arrow
+@Dir = Dir
+@astLabeledStmt = "*ast.LabeledStmt"
+@Stmt = Stmt
+@astIndexListExpr = "*ast.IndexListExpr"
+@Indices = Indices
+@astSendStmt = "*ast.SendStmt"
+@Chan = Chan
+@astEmptyStmt = "*ast.EmptyStmt"
+@Semicolon = Semicolon
+@Implicit = Implicit
+@true = true
+@GoVersion = GoVersion
+@ValueEnd = ValueEnd
 -- last keywords first part
 
 -- ************
@@ -291,6 +309,7 @@ tokens :-
 
 @MINUS { lex' AlexRawToken_MINUS }
 @TIMES { lex' AlexRawToken_TIMES }
+@OTHER_OP { lex' AlexRawToken_OTHER_OP }
 
 -- ************
 -- *          *
@@ -469,6 +488,23 @@ tokens :-
 @astCaseClause {lex' AlexRawToken_astCaseClause}
 @astSwitchStmt {lex' AlexRawToken_astSwitchStmt}
 @const {lex' AlexRawToken_const}
+@astEllipsis {lex' AlexRawToken_astEllipsis}
+@astChanType {lex' AlexRawToken_astChanType}
+@Begin {lex' AlexRawToken_Begin}
+@Arrow {lex' AlexRawToken_Arrow}
+@Dir {lex' AlexRawToken_Dir}
+@astLabeledStmt {lex' AlexRawToken_astLabeledStmt}
+@Stmt {lex' AlexRawToken_Stmt}
+@astIndexListExpr {lex' AlexRawToken_astIndexListExpr}
+@Indices {lex' AlexRawToken_Indices}
+@astSendStmt {lex' AlexRawToken_astSendStmt}
+@Chan {lex' AlexRawToken_Chan}
+@astEmptyStmt {lex' AlexRawToken_astEmptyStmt}
+@Semicolon {lex' AlexRawToken_Semicolon}
+@Implicit {lex' AlexRawToken_Implicit}
+@true {lex' AlexRawToken_true}
+@GoVersion {lex' AlexRawToken_GoVersion}
+@ValueEnd {lex' AlexRawToken_ValueEnd}
 -- last keywords second part
 
 -- ***************************
@@ -737,6 +773,23 @@ data AlexRawToken
      | AlexRawToken_astCaseClause
      | AlexRawToken_astSwitchStmt
      | AlexRawToken_const
+     | AlexRawToken_ValueEnd
+     | AlexRawToken_GoVersion
+     | AlexRawToken_true
+     | AlexRawToken_Implicit
+     | AlexRawToken_Semicolon
+     | AlexRawToken_astEmptyStmt
+     | AlexRawToken_Chan
+     | AlexRawToken_astSendStmt
+     | AlexRawToken_Indices
+     | AlexRawToken_astIndexListExpr
+     | AlexRawToken_Stmt
+     | AlexRawToken_astLabeledStmt
+     | AlexRawToken_Dir
+     | AlexRawToken_Arrow
+     | AlexRawToken_Begin
+     | AlexRawToken_astChanType
+     | AlexRawToken_astEllipsis
      -- last keywords third part
 
      -- ***************
@@ -760,6 +813,7 @@ data AlexRawToken
 
      | AlexRawToken_MINUS
      | AlexRawToken_TIMES
+     | AlexRawToken_OTHER_OP
 
      -- ***************
      -- *             *
