@@ -24,7 +24,7 @@ import Data.Either
 import Data.List ( map, isInfixOf, isPrefixOf )
 import Data.Char ( isDigit )
 import Data.List.Split ( splitOn )
-import Data.Map ( toList, fromList, empty, Map, filter )
+import Data.Map ( toList, fromList, empty, Map, filter, union )
 
 }
 
@@ -835,7 +835,7 @@ exp_interface:
     'Incomplete' ':' 'false'
 '}'
 {
-    Ast.ExpNull $ Ast.ExpNullContent $ Token.ConstNull $7
+    interfaceType $7 [ n | (Just names, _, _) <- $10, n <- names ]
 }
 
 exps:
@@ -1022,7 +1022,7 @@ exp_struct:
             Token.content = "structify",
             Token.location = $7
         },
-        Ast.args = [ fieldme x y z | (x,y,z) <- structFieldsFrom $10 ],
+        Ast.args = concat [ fieldme x y z | (x,y,z) <- structFieldsFrom $10 ],
         Ast.expCallLocation = $7
     }
 }
@@ -1043,7 +1043,7 @@ stmt_class:
         Ast.stmtClassName = Token.ClassName $8,
         Ast.stmtClassSupers = [],
         Ast.stmtClassDataMembers = dataMembersFrom $17,
-        Ast.stmtClassMethods = methodsFrom (Token.ClassName $8) (dataMembersFrom $17)
+        Ast.stmtClassMethods = classMethodsFrom (Token.ClassName $8) $17
     }
 }
 
@@ -1557,12 +1557,25 @@ jsonme (Just s) = case "json:" `isInfixOf` (Token.constStrValue s) of {
     False -> Token.Named "string" (Token.constStrLocation s)
 }
 
-fieldme :: Token.Named -> Ast.Var -> Token.Named -> Ast.Exp
-fieldme f v info = Ast.ExpVar $ Ast.ExpVarContent $ Ast.VarField $ Ast.VarFieldContent {
-    Ast.varFieldLhs = Ast.ExpVar (Ast.ExpVarContent (Ast.VarSimple (Ast.VarSimpleContent (Token.VarName info)))),
+-- | a struct field `f v` is the field read `v.f` ( its type `v` as the lhs ),
+-- and a field with a `json:` tag one more : `<dhscanner-json-tag>.f`
+fieldme :: Token.Named -> Ast.Var -> Token.Named -> [ Ast.Exp ]
+fieldme f v info = fieldRead v f : [ fieldRead (varme (Token.Named jsonTagMarker (Token.location info))) f | Token.content info == "json" ]
+
+fieldRead :: Ast.Var -> Token.Named -> Ast.Exp
+fieldRead v f = Ast.ExpVar $ Ast.ExpVarContent $ Ast.VarField $ Ast.VarFieldContent {
+    Ast.varFieldLhs = Ast.ExpVar (Ast.ExpVarContent v),
     Ast.varFieldName = Token.FieldName f,
-    Ast.varFieldLocation = Token.location f   
+    Ast.varFieldLocation = Token.location f
 }
+
+-- | marks a struct field with a `json:` tag ( 'fieldme' ) : no go identifier
+jsonTagMarker :: String
+jsonTagMarker = "<dhscanner-json-tag>"
+
+isJsonTagMarker :: Ast.Var -> Bool
+isJsonTagMarker (Ast.VarSimple (Ast.VarSimpleContent (Token.VarName v))) = Token.content v == jsonTagMarker
+isJsonTagMarker _ = False
 
 paramify :: Maybe Ast.Var -> [ Token.Named ] -> [ Ast.Param ]
 paramify Nothing names = Data.List.map paramifySingleNoType names
@@ -1588,14 +1601,11 @@ nameExp :: Ast.Exp -> Maybe Ast.Var
 nameExp (Ast.ExpVar (Ast.ExpVarContent v)) = nameExp' v
 nameExp _ = Nothing
 
-chooseBetween :: Token.Named -> Ast.Var -> Token.Named
-chooseBetween _ (Ast.VarSimple (Ast.VarSimpleContent (Token.VarName v))) = v
-chooseBetween f _ = f
-
+-- | the data member `f`, its nominal type `v` ( the field's declared type )
 dataFrom :: Ast.Var -> Token.Named -> Ast.DataMember
 dataFrom v f = Ast.DataMember {
     Ast.dataMemberName = Token.MemberName f,
-    Ast.dataMemberNominalType = Just (varme (chooseBetween f v)),
+    Ast.dataMemberNominalType = Just v,
     Ast.dataMemberInitValue = Nothing,
     Ast.dataMemberAnnotations = []
 }
@@ -1603,43 +1613,42 @@ dataFrom v f = Ast.DataMember {
 dataMemberFrom'' :: Token.FieldName -> Ast.Var -> Maybe (Token.MemberName, Ast.DataMember)
 dataMemberFrom'' (Token.FieldName f) v = Just ((Token.MemberName f), dataFrom v f)
 
-dataMemberFrom' :: Ast.VarFieldContent -> Maybe (Token.MemberName, Ast.DataMember)
-dataMemberFrom' (Ast.VarFieldContent (Ast.ExpVar (Ast.ExpVarContent v)) field _) = dataMemberFrom'' field v
-dataMemberFrom' _ = Nothing
+-- | `keep` : which of the field reads 'fieldme' made ( by their lhs )
+dataMemberFrom' :: (Ast.Var -> Bool) -> Ast.VarFieldContent -> Maybe (Token.MemberName, Ast.DataMember)
+dataMemberFrom' keep (Ast.VarFieldContent (Ast.ExpVar (Ast.ExpVarContent v)) field _) | keep v = dataMemberFrom'' field v
+dataMemberFrom' _ _ = Nothing
 
-dataMemberFrom :: Ast.Exp -> Maybe (Token.MemberName, Ast.DataMember)
-dataMemberFrom (Ast.ExpVar (Ast.ExpVarContent (Ast.VarField v))) = dataMemberFrom' v
-dataMemberFrom _ = Nothing
+dataMemberFrom :: (Ast.Var -> Bool) -> Ast.Exp -> Maybe (Token.MemberName, Ast.DataMember)
+dataMemberFrom keep (Ast.ExpVar (Ast.ExpVarContent (Ast.VarField v))) = dataMemberFrom' keep v
+dataMemberFrom _ _ = Nothing
 
-dataMembersFrom4 :: [ Ast.Exp ] -> Map Token.MemberName Ast.DataMember
-dataMembersFrom4 = Data.Map.fromList . mapMaybe dataMemberFrom
+dataMembersFrom4 :: (Ast.Var -> Bool) -> [ Ast.Exp ] -> Map Token.MemberName Ast.DataMember
+dataMembersFrom4 keep = Data.Map.fromList . mapMaybe (dataMemberFrom keep)
 
-dataMembersFrom''' :: [ Ast.Exp ] -> Ast.DataMembers
-dataMembersFrom''' args = Ast.DataMembers (dataMembersFrom4 args)
+dataMembersFrom''' :: (Ast.Var -> Bool) -> [ Ast.Exp ] -> Ast.DataMembers
+dataMembersFrom''' keep args = Ast.DataMembers (dataMembersFrom4 keep args)
 
-dataMembersFrom'' :: Token.Named -> [ Ast.Exp ] -> Ast.DataMembers
-dataMembersFrom'' v args = case ((Token.content v) == "structify") of {
-    True -> dataMembersFrom''' args;
+dataMembersFrom'' :: (Ast.Var -> Bool) -> Token.Named -> [ Ast.Exp ] -> Ast.DataMembers
+dataMembersFrom'' keep v args = case ((Token.content v) == "structify") of {
+    True -> dataMembersFrom''' keep args;
     False -> Ast.DataMembers Data.Map.empty
 }
 
-dataMembersFrom' :: Ast.Exp -> [ Ast.Exp ] -> Ast.DataMembers
-dataMembersFrom' (Ast.ExpVar (Ast.ExpVarContent (Ast.VarSimple (Ast.VarSimpleContent (Token.VarName v))))) args = dataMembersFrom'' v args
-dataMembersFrom' _ _ = Ast.DataMembers Data.Map.empty
+dataMembersFrom' :: (Ast.Var -> Bool) -> Ast.Exp -> [ Ast.Exp ] -> Ast.DataMembers
+dataMembersFrom' keep (Ast.ExpVar (Ast.ExpVarContent (Ast.VarSimple (Ast.VarSimpleContent (Token.VarName v))))) args = dataMembersFrom'' keep v args
+dataMembersFrom' _ _ _ = Ast.DataMembers Data.Map.empty
 
+dataMembersWith :: (Ast.Var -> Bool) -> Ast.Exp -> Ast.DataMembers
+dataMembersWith keep (Ast.ExpCall call) = dataMembersFrom' keep (Ast.callee call) (Ast.args call)
+dataMembersWith _ _ = Ast.DataMembers Data.Map.empty
+
+-- | a struct's data members, each with its declared type
 dataMembersFrom :: Ast.Exp -> Ast.DataMembers
-dataMembersFrom (Ast.ExpCall call) = dataMembersFrom' (Ast.callee call) (Ast.args call)
-dataMembersFrom _ = Ast.DataMembers Data.Map.empty
+dataMembersFrom = dataMembersWith (not . isJsonTagMarker)
 
-keepJsonDataMember' :: Token.VarName -> Bool
-keepJsonDataMember' (Token.VarName (Token.Named v _)) = (v == "json")
-
-keepJsonDataMember :: Ast.DataMember -> Bool
-keepJsonDataMember (Ast.DataMember _ (Just (Ast.VarSimple (Ast.VarSimpleContent v))) _ _) = keepJsonDataMember' v
-keepJsonDataMember _ = False
-
-keepJsonDataMembers :: Map Token.MemberName Ast.DataMember -> Map Token.MemberName Ast.DataMember
-keepJsonDataMembers = Data.Map.filter keepJsonDataMember
+-- | a struct's data members with a `json:` tag
+jsonMembersFrom :: Ast.Exp -> Ast.DataMembers
+jsonMembersFrom = dataMembersWith isJsonTagMarker
 
 paramFrom :: Token.Named -> Ast.Param
 paramFrom name = Ast.Param {
@@ -1647,6 +1656,41 @@ paramFrom name = Ast.Param {
     Ast.paramNominalType = Just (varme (Token.Named "json" (Token.location name))),
     Ast.paramSerialIdx = 0,
     Ast.paramAnnotations = []
+}
+
+-- | an interface with methods, `interfacify( m1, m2, .. )` ( an empty one,
+-- `interface{}`, stays null ) : its type spec is a class like a struct's,
+-- whose methods have no body ( 'interfaceMethodsFrom' ). Embedded
+-- interfaces ( a field with no names ) are left out.
+interfaceType :: Location -> [ Token.Named ] -> Ast.Exp
+interfaceType loc [] = Ast.ExpNull $ Ast.ExpNullContent $ Token.ConstNull loc
+interfaceType loc methods = Ast.ExpCall $ Ast.ExpCallContent {
+    Ast.callee = Ast.ExpVar (Ast.ExpVarContent (varme (Token.Named "interfacify" loc))),
+    Ast.args = [ Ast.ExpVar (Ast.ExpVarContent (varme m)) | m <- methods ],
+    Ast.expCallLocation = loc
+}
+
+-- | the methods of a struct's class ( its `json:` tagged members ) or an
+-- interface's ( its method names, no body )
+classMethodsFrom :: Token.ClassName -> Ast.Exp -> Ast.Methods
+classMethodsFrom c t = Ast.Methods (union (Ast.actualMethods (methodsFrom c (jsonMembersFrom t))) (interfaceMethodsFrom c t))
+
+interfaceMethodsFrom :: Token.ClassName -> Ast.Exp -> Map Token.MethodName Ast.StmtMethodContent
+interfaceMethodsFrom c (Ast.ExpCall (Ast.ExpCallContent (Ast.ExpVar (Ast.ExpVarContent (Ast.VarSimple (Ast.VarSimpleContent (Token.VarName f))))) args _))
+    | Token.content f == "interfacify" = fromList [ (Token.MethodName m, interfaceMethod c m) | Ast.ExpVar (Ast.ExpVarContent (Ast.VarSimple (Ast.VarSimpleContent (Token.VarName m)))) <- args ]
+interfaceMethodsFrom _ _ = empty
+
+interfaceMethod :: Token.ClassName -> Token.Named -> Ast.StmtMethodContent
+interfaceMethod c name = Ast.StmtMethodContent {
+    Ast.stmtMethodReturnType = Nothing,
+    Ast.stmtMethodName = Token.MethodName name,
+    Ast.stmtMethodParams = [],
+    Ast.stmtMethodBody = [],
+    Ast.stmtMethodAnnotations = [],
+    Ast.stmtMethodLocation = Token.location name,
+    Ast.hostingClassName = c,
+    Ast.hostingClassSupers = [],
+    Ast.hostingClassAnnotations = []
 }
 
 methodFrom :: Token.ClassName -> Ast.DataMember -> Ast.StmtMethodContent
@@ -1675,7 +1719,7 @@ methodsFrom' :: Token.ClassName -> Map Token.MemberName Ast.DataMember -> Ast.Me
 methodsFrom' c = Ast.Methods . (methodsFrom'' c)
 
 methodsFrom :: Token.ClassName -> Ast.DataMembers -> Ast.Methods
-methodsFrom c (Ast.DataMembers dataMembers) = methodsFrom' c (keepJsonDataMembers dataMembers)
+methodsFrom c (Ast.DataMembers dataMembers) = methodsFrom' c dataMembers
 
 superify' :: Ast.Var -> Token.SuperName
 superify' (Ast.VarSimple (Ast.VarSimpleContent (Token.VarName v))) = Token.SuperName v
