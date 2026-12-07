@@ -373,7 +373,7 @@ program:
     Ast.Root
     {
         Ast.filename = getFilename $1,
-        Ast.stmts = $16
+        Ast.stmts = typesFirst $16
     }
 }
 
@@ -838,15 +838,6 @@ exp_interface:
     interfaceType $7 [ n | (Just names, _, _) <- $10, n <- names ]
 }
 
-exps:
-values
-{
-    case $1 of {
-        (v:_) -> v;
-        [] -> Ast.ExpNull $ Ast.ExpNullContent $ Token.ConstNull (Location "" 1 1 1 1)
-    }
-}
-
 exp_lambda:
 '*ast.FuncLit'
 '{'
@@ -882,7 +873,6 @@ exp_maptype:
 }
 
 exp:
-exps { $1 } |
 exp_str { Ast.ExpStr $ Ast.ExpStrContent $1 } |
 exp_int { Ast.ExpInt $ Ast.ExpIntContent $1 } |
 exp_var { $1 } |
@@ -1180,12 +1170,12 @@ stmt_return:
 '*ast.ReturnStmt'
 '{'
     'Return' ':' filename ':' location
-    'Results' ':' ornull(exp)
+    'Results' ':' orempty(values)
 '}'
 {
     Ast.StmtReturn $ Ast.StmtReturnContent
     {
-        Ast.stmtReturnValue = $10,
+        Ast.stmtReturnValue = returned $7 $10,
         Ast.stmtReturnLocation = $7
     }
 }
@@ -1784,6 +1774,38 @@ tupleAssign loc lhs rhs
 rangeStmt :: Location -> [ Ast.Exp ] -> Ast.Exp -> Ast.Stmt -> Ast.Stmt
 rangeStmt loc targets x body = Ast.StmtBlock $ Ast.StmtBlockContent ([ assign v (iterateOver loc x) | Ast.ExpVar (Ast.ExpVarContent v) <- targets, not (isBlank v) ] ++ [ loop ]) loc
     where loop = Ast.StmtWhile $ Ast.StmtWhileContent { Ast.stmtWhileCond = x, Ast.stmtWhileBody = [ body ], Ast.stmtWhileLocation = loc }
+
+-- | the value of `return a, b, ..` : a single value as is, several values as
+-- one instrumented call ( tag [tuple] ), so the calls in every value stay
+returned :: Location -> [ Ast.Exp ] -> Maybe Ast.Exp
+returned _ [] = Nothing
+returned _ [ v ] = Just v
+returned loc vs = Just $ Ast.ExpCall $ Ast.ExpCallContent {
+    Ast.callee = Ast.ExpVar $ Ast.ExpVarContent $ varme (Token.Named "<dhscanner-instrumentation>[tuple]" loc),
+    Ast.args = vs,
+    Ast.expCallLocation = loc
+}
+
+-- | a go package's top level declarations have no order : imports, then
+-- type declarations, then the rest ( each in source order ), so a method
+-- finds its type declared, also one declared further down the file ( eg a
+-- type of a sibling file of the package, appended by the go front )
+typesFirst :: [ Ast.Stmt ] -> [ Ast.Stmt ]
+typesFirst stmts = imports ++ types ++ rest
+    where
+        imports = Prelude.filter isImportDecl stmts
+        types = Prelude.filter (\s -> not (isImportDecl s) && isTypeDecl s) stmts
+        rest = Prelude.filter (\s -> not (isImportDecl s) && not (isTypeDecl s)) stmts
+
+isImportDecl :: Ast.Stmt -> Bool
+isImportDecl (Ast.StmtImport _) = True
+isImportDecl (Ast.StmtBlock (Ast.StmtBlockContent ss _)) = not (null ss) && all isImportDecl ss
+isImportDecl _ = False
+
+isTypeDecl :: Ast.Stmt -> Bool
+isTypeDecl (Ast.StmtClass _) = True
+isTypeDecl (Ast.StmtBlock (Ast.StmtBlockContent ss _)) = any isTypeDecl ss
+isTypeDecl _ = False
 
 iterateOver :: Location -> Ast.Exp -> Ast.Exp
 iterateOver loc x = Ast.ExpCall $ Ast.ExpCallContent {
