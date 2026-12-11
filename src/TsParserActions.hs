@@ -23,7 +23,7 @@ import qualified Common
 -- * general imports *
 -- *                 *
 -- *******************
-import Data.Maybe ( fromMaybe, catMaybes, mapMaybe )
+import Data.Maybe ( fromMaybe, catMaybes, mapMaybe, maybeToList, isNothing )
 -- `foldl'` was moved from Data.List into Prelude in base-4.20 (GHC 9.10+),
 -- so under GHC 9.14.1 the explicit import is flagged by -Wunused-imports
 -- and, since the parsers service also runs with -Werror, it fails the
@@ -117,6 +117,14 @@ parameterChunk1 name maybeTypeHint = [Ast.Param {
     Ast.paramSerialIdx = 156,
     Ast.paramAnnotations = []
 }]
+
+-- | `@Body() dto: T` : the parameter's decorators are its annotations
+-- ( with whether it is a parameter property : `private` / `protected` /
+-- `readonly` / `public` reach the grammar as a keyword modifier, see
+-- the front )
+parameterChunk1'' :: Maybe [Maybe Ast.Exp] -> Token.Named -> Maybe (Maybe Token.Named) -> (Bool, [Ast.Param])
+parameterChunk1'' mods name maybeTypeHint = (isProperty, [ p { Ast.paramAnnotations = decorators mods } | p <- parameterChunk1 name maybeTypeHint ])
+    where isProperty = any isNothing (fromMaybe [] mods)
 
 -- ***************
 -- *             *
@@ -348,6 +356,12 @@ stmtWhile loc cond body = Ast.StmtWhile $ Ast.StmtWhileContent {
     Ast.stmtWhileLocation = loc
 }
 
+-- | `for ( const x of xs ) body` / `for ( const k in o ) body` : a loop on
+-- `xs` whose body first binds its variables to `xs` itself ( an element is
+-- the collection, field insensitive like every other read )
+stmtForEach :: Location -> [Ast.Var] -> Ast.Exp -> [Ast.Stmt] -> Ast.Stmt
+stmtForEach loc vars iterable body = stmtWhile loc iterable (assignify vars iterable ++ body)
+
 -- **************
 -- *            *
 -- * stmt class *
@@ -360,6 +374,68 @@ stmtClass name maybeSupers bodyStmts = Ast.StmtClass $ Ast.StmtClassContent {
     Ast.stmtClassDataMembers = Ast.DataMembers Data.Map.empty,
     Ast.stmtClassMethods = stmtsToMethods bodyStmts
 }
+
+-- | a class with its modifiers ( `@Controller( .. )` ) : the decorators
+-- become the hosting class annotations of every method, like java
+-- and every method is hosted by the class ( its name and supers ), like
+-- java. The fields come from property declarations and from constructor
+-- parameter properties ( see 'stmtConstructor'' ).
+stmtClass' :: Maybe [Maybe Ast.Exp] -> Token.Named -> Maybe [Maybe Token.Named] -> [Ast.Stmt] -> Ast.Stmt
+stmtClass' mods name maybeSupers bodyStmts = case stmtClass name maybeSupers (Data.List.map Just bodyStmts) of
+    Ast.StmtClass c -> Ast.StmtClass c {
+        Ast.stmtClassDataMembers = Ast.DataMembers (Data.Map.fromList [ (Ast.dataMemberName d, d) | d <- fields ]),
+        Ast.stmtClassMethods = Ast.Methods (Data.Map.map (hosted c) (Ast.actualMethods (Ast.stmtClassMethods c)))
+    }
+    other -> other
+    where
+        fields = [ dataMember v | Ast.StmtVardec v <- bodyStmts ]
+        hosted c m = m {
+            Ast.hostingClassName = Ast.stmtClassName c,
+            Ast.hostingClassSupers = Ast.stmtClassSupers c,
+            Ast.hostingClassAnnotations = decorators mods
+        }
+
+-- | a class field, from its declaration ( see 'stmtProperty' )
+dataMember :: Ast.StmtVardecContent -> Ast.DataMember
+dataMember v = Ast.DataMember {
+    Ast.dataMemberName = Token.MemberName (Token.getVarNameToken (Ast.stmtVardecName v)),
+    Ast.dataMemberNominalType = Ast.stmtVardecNominalType v,
+    Ast.dataMemberInitValue = Ast.stmtVardecInitValue v,
+    Ast.dataMemberAnnotations = []
+}
+
+-- | `x: T = v` in a class body : a declaration of the field `x` ( 'stmtClass''
+-- collects it ), typed by its type hint or its initial value
+stmtProperty :: Token.Named -> Maybe (Maybe Token.Named) -> Maybe Ast.Exp -> Ast.Stmt
+stmtProperty name maybeTypeHint initValue = Ast.StmtVardec $ Ast.StmtVardecContent {
+    Ast.stmtVardecName = Token.VarName name,
+    Ast.stmtVardecNominalType = case maybeTypeHint of { Just (Just t) -> Just (varify t); _ -> Nothing },
+    Ast.stmtVardecInitValue = initValue,
+    Ast.stmtVardecLocation = Token.location name
+}
+
+-- | a constructor, and a field declaration for each of its parameter
+-- properties ( `constructor( private svc: Svc )` declares the field `svc` )
+stmtConstructor' :: Location -> [ (Bool, [Ast.Param]) ] -> Maybe [Ast.Stmt] -> [Ast.Stmt]
+stmtConstructor' loc chunks maybeBody = maybeToList (stmtConstructor loc (concatMap snd chunks) maybeBody) ++ fields
+    where
+        fields = [ parameterProperty p | (True, ps) <- chunks, p <- ps ]
+        parameterProperty p = Ast.StmtVardec $ Ast.StmtVardecContent {
+            Ast.stmtVardecName = Token.VarName (Token.getParamNameToken (Ast.paramName p)),
+            Ast.stmtVardecNominalType = Ast.paramNominalType p,
+            Ast.stmtVardecInitValue = Nothing,
+            Ast.stmtVardecLocation = Token.location (Token.getParamNameToken (Ast.paramName p))
+        }
+
+-- | the decorators of a modifiers list ( `public`, `static`, `default` carry none )
+decorators :: Maybe [Maybe Ast.Exp] -> [Ast.Exp]
+decorators = catMaybes . fromMaybe []
+
+-- | `@Post( '/x' )` is a call ; a bare `@Exclude` is a call without args,
+-- so codegen lowers both like a java annotation
+decorator :: Location -> Ast.Exp -> Ast.Exp
+decorator _ e@(Ast.ExpCall _) = e
+decorator loc e = Ast.ExpCall $ Ast.ExpCallContent { Ast.callee = e, Ast.args = [], Ast.expCallLocation = loc }
 
 stmtsToMethods :: [Maybe Ast.Stmt] -> Ast.Methods
 stmtsToMethods maybeStmts = Ast.Methods $ Data.Map.fromList
@@ -399,6 +475,12 @@ stmtMethod loc name params maybeReturnType maybeBody = Just $ Ast.StmtMethod $ A
     Ast.hostingClassSupers = [],
     Ast.hostingClassAnnotations = []
 }
+
+-- | a method with its modifiers : the decorators are its annotations
+stmtMethod' :: Maybe [Maybe Ast.Exp] -> Location -> Token.Named -> [Ast.Param] -> Maybe (Maybe Token.Named) -> Maybe [Ast.Stmt] -> Maybe Ast.Stmt
+stmtMethod' mods loc name params maybeReturnType maybeBody = case stmtMethod loc name params maybeReturnType maybeBody of
+    Just (Ast.StmtMethod m) -> Just (Ast.StmtMethod m { Ast.stmtMethodAnnotations = decorators mods })
+    other -> other
 
 methodReturnType :: Location -> Maybe (Maybe Token.Named) -> Maybe Ast.Var
 methodReturnType loc maybeReturnType = case maybeReturnType of
@@ -692,6 +774,10 @@ expTernary loc cond thenExp elseExp = instrumentationCall "ternary" loc [
 -- instrumented Ast.ExpCall in this module (see `instrumentationCall`).
 property :: Location -> Ast.Exp -> Ast.Exp -> Ast.Exp
 property loc keyExp valueExp = instrumentationCall "kv" loc [keyExp, valueExp]
+
+shorthandProperty :: Location -> Token.Named -> Ast.Exp
+shorthandProperty loc name = property loc key (expvarify name)
+    where key = Ast.ExpStr $ Ast.ExpStrContent $ Token.ConstStr (Token.content name) (Token.location name)
 
 -- *****************
 -- *               *

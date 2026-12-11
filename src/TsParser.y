@@ -27,7 +27,7 @@ import qualified Common
 -- *******************
 import Data.List ( map, stripPrefix, isPrefixOf )
 import Data.Map ( empty, fromList )
-import Data.Maybe ( fromMaybe )
+import Data.Maybe ( fromMaybe, maybeToList )
 
 }
 
@@ -665,7 +665,7 @@ stmtForOf:
     stmtOrBlock
 ')'
 {
-    Actions.stmtWhile $2 $17 $19
+    Actions.stmtForEach $2 $13 $17 $19
 }
 
 -- instrumented as dhscanner Ast.StmtWhile
@@ -687,7 +687,7 @@ stmtForIn:
     stmtOrBlock
 ')'
 {
-    Actions.stmtWhile $2 $16 $18
+    Actions.stmtForEach $2 $12 $16 $18
 }
 
 -- instrumented as dhscanner Ast.StmtWhile
@@ -816,7 +816,7 @@ stmtClass_1:
 stmtClass_2:
 'ClassDeclaration' loc
 '('
-    optional(defaultKeyword)
+    optional(modifiers)
     classKeyword
     identifier
     optional(generics)
@@ -824,29 +824,53 @@ stmtClass_2:
     possibly_empty_commalistof(stmtPropertyOrMethod)
 ')'
 {
-    Actions.stmtClass $6 $8 $9
+    Actions.stmtClass' $4 $6 $8 (concat $9)
 }
 
+-- `@Get( '/x' ) public static` : the decorators, keywords and `default`
+-- of a class, member or parameter, in one comma separated list ( the
+-- front emits them as one modifiers syntax list ). Only the decorators
+-- are kept.
+modifiers: commalistof(modifier) { $1 }
+
+modifier:
+decorator { Just $1 } |
+publicKeyword { Nothing } |
+staticKeyword { Nothing } |
+defaultKeyword { Nothing }
+
+-- `@Post( '/x' )` / `@Exclude` : a call, like a java annotation
+decorator:
+'Decorator' loc
+'('
+    'AtToken' loc '(' ')'
+    exp
+')'
+{
+    Actions.decorator $2 $8
+}
+
+-- a member is a method, a field, or a constructor with the fields its
+-- parameter properties declare
 stmtPropertyOrMethod:
-stmtProperty { $1 } |
-stmtMethod { $1 } |
-stmtRedundantExtraSemicolon { $1 }
+stmtProperty { [$1] } |
+stmtMethod { maybeToList $1 } |
+stmtMethod_2 { $1 } |
+stmtRedundantExtraSemicolon { [] }
 
 -- `public static x?: T = v` / `x!: T`
 stmtProperty:
 'PropertyDeclaration' loc
 '('
-    optional(publicKeyword)
-    optional(staticKeyword)
+    optional(modifiers)
     identifier optional(choice(questionToken, exclamationToken)) optional(type_hint) optional(default_value) optional(semicolonToken)
 ')'
 {
-    Nothing
+    Actions.stmtProperty $5 $7 $8
 }
 
 stmtMethod:
 stmtMethod_1 { $1 } |
-stmtMethod_2 { $1 } |
 stmtMethod_3 { $1 }
 
 -- a getter / setter is a method of that name
@@ -857,8 +881,7 @@ accessorKeyword: 'GetKeyword' loc '(' ')' { Nothing } | 'SetKeyword' loc '(' ')'
 stmtMethod_3:
 accessorOpen
 '('
-    optional(publicKeyword)
-    optional(staticKeyword)
+    optional(modifiers)
     accessorKeyword
     identifier
     openParenToken
@@ -868,14 +891,13 @@ accessorOpen
     block
 ')'
 {
-    Actions.stmtMethod $1 $6 $8 $10 (Just $11)
+    Actions.stmtMethod' $3 $1 $5 $7 $9 (Just $10)
 }
 
 stmtMethod_1:
 'MethodDeclaration' loc
 '('
-    optional(publicKeyword)
-    optional(staticKeyword)
+    optional(modifiers)
     identifier
     openParenToken
     parameters
@@ -884,22 +906,34 @@ stmtMethod_1:
     optional(block)
 ')'
 {
-    Actions.stmtMethod $2 $6 $8 $10 $11
+    Actions.stmtMethod' $4 $2 $5 $7 $9 $10
 }
 
 stmtMethod_2:
 'Constructor' loc
 '('
-    optional(publicKeyword)
+    optional(modifiers)
     optional(constructorKeyword)
     openParenToken
-    parameters
+    possibly_empty_commalistof(ctorParameterChunk)
     closeParenToken
     optional(block)
 ')'
 {
-    Actions.stmtConstructor $2 $7 $9
+    Actions.stmtConstructor' $2 $7 $9
 }
+
+-- a constructor parameter, and whether it is a parameter property
+-- ( `private readonly svc: Svc` declares the field `svc` )
+ctorParameterChunk:
+parameterChunk1 { $1 } |
+parameterChunk2 { (False, $1) } |
+parameterChunk3 { (False, $1) } |
+parameterChunk4 { (False, $1) } |
+parameterChunk5 { (False, $1) } |
+parameterChunk6 { (False, $1) } |
+parameterChunk7 { (False, $1) } |
+parameterChunk8 { (False, $1) }
 
 stmtRedundantExtraSemicolon: 'SemicolonClassElement' loc '(' ')' { Nothing }
 
@@ -942,26 +976,26 @@ parameters:
 possibly_empty_commalistof(parameterChunk) { concat $1 }
 
 parameterChunk:
-parameterChunk1 { $1 } |
+parameterChunk1 { snd $1 } |
 parameterChunk2 { $1 } |
 parameterChunk3 { $1 } |
 parameterChunk4 { $1 } |
 parameterChunk5 { $1 } |
 parameterChunk6 { $1 } |
 parameterChunk7 { $1 } |
-parameterChunk8 { $1 } |
-parameterChunk9 { $1 }
+parameterChunk8 { $1 }
 
 parameterChunk1:
 'Parameter' loc
 '('
+    optional(modifiers)
     identifier
     optional(questionToken)
     optional(type_hint)
     optional(default_value)
 ')'
 {
-    Actions.parameterChunk1 $4 $6
+    Actions.parameterChunk1'' $4 $5 $7
 }
 
 parameterChunk2:
@@ -1049,19 +1083,6 @@ parameterChunk8:
     []
 }
 
--- Allow parameter properties with 'public' modifier in constructors
-parameterChunk9:
-'Parameter' loc
-'('
-    publicKeyword
-    identifier
-    optional(questionToken)
-    optional(type_hint)
-    optional(default_value)
-')'
-{
-    Actions.parameterChunk1 $5 $7
-}
 
 property_signature_as_param:
 'PropertySignature' loc
@@ -2426,30 +2447,14 @@ stmt_method:
     }
 }
 
-shorthandElement:
-identifier
-{
-    Ast.StmtMethodContent
-    {
-        Ast.stmtMethodReturnType = Just (Actions.varify $1),
-        Ast.stmtMethodName = Token.MethodName $1,
-        Ast.stmtMethodParams = [],
-        Ast.stmtMethodBody = [],
-        Ast.stmtMethodAnnotations = [],
-        Ast.stmtMethodLocation = Token.location $1,
-        Ast.hostingClassName = Token.ClassName $1,
-        Ast.hostingClassSupers = [],
-        Ast.hostingClassAnnotations = []
-    } 
-}
-
+-- `{ x }` == `{ x: x }` : a kv whose value reads the local `x`
 shorthandPropertyAssignment_1:
 'ShorthandPropertyAssignment' loc
 '('
-    shorthandElement
+    identifier
 ')'
 {
-    $4
+    Actions.shorthandProperty $2 $4
 }
 
 shorthandPropertyAssignment_2:
@@ -2483,10 +2488,6 @@ accessorOpen
     }
 }
 
-
-shorthandPropertyAssignment:
-shorthandPropertyAssignment_1 { $1 } |
-shorthandPropertyAssignment_2 { $1 }
 
 -- instrumented as dhscanner Ast.ExpCall
 expDelete:
@@ -2756,7 +2757,8 @@ spread_exp:
 
 property_assignment:
 property { $1 } |
-shorthandPropertyAssignment { lambdame' $1 } |
+shorthandPropertyAssignment_1 { $1 } |
+shorthandPropertyAssignment_2 { lambdame' $1 } |
 spread_exp { $1 }
 
 -- ************
