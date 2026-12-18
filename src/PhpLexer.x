@@ -28,6 +28,7 @@ import Control.Monad ( liftM )
 import Data.List
 import Location
 import Common
+import qualified Ast
 }
 
 -- ***********
@@ -189,6 +190,13 @@ import Common
 @KW_EXPR_BINOP_OR2  = "Expr_BinaryOp_BitwiseOr"
 @KW_EXPR_BINOP_AND  = "Expr_BinaryOp_BooleanAnd"
 @Expr_NullsafePropertyFetch = Expr_NullsafePropertyFetch
+@Expr_NullsafeMethodCall = Expr_NullsafeMethodCall
+@Expr_BitwiseNot = Expr_BitwiseNot
+@Expr_AssignRef = Expr_AssignRef
+@scalarType = scalarType
+@Stmt_EnumCase = Stmt_EnumCase
+@Stmt_Enum = Stmt_Enum
+@Stmt_Finally = Stmt_Finally
 @Expr_BinaryOp_LogicalAnd = Expr_BinaryOp_LogicalAnd
 @attrGroups = attrGroups
 @flags = flags
@@ -264,7 +272,8 @@ import Common
 @DIGIT = 0-9
 @INT   = @DIGIT+
 @DOT   = \.
-@FLOAT = (@DIGIT+)(@DOT)(@DIGIT+)
+-- 4.0E-15 : the native ast prints small / large floats with an exponent
+@FLOAT = (@DIGIT+)(@DOT)(@DIGIT+)([eE][\+\-]?@DIGIT+)?
 
 -- ***************
 -- *             *
@@ -447,6 +456,13 @@ tokens :-
 @KW_EXPR_BINOP_AND  { lex' AlexRawToken_EXPR_BINOP_AND  }
 @KW_EXPR_UNOP_NOT   { lex' AlexRawToken_EXPR_UNOP_NOT   }
 @Expr_NullsafePropertyFetch {lex' AlexRawToken_Expr_NullsafePropertyFetch}
+@Expr_NullsafeMethodCall {lex' AlexRawToken_Expr_NullsafeMethodCall}
+@Expr_BitwiseNot {lex' AlexRawToken_Expr_BitwiseNot}
+@Expr_AssignRef {lex' AlexRawToken_Expr_AssignRef}
+@scalarType {lex' AlexRawToken_scalarType}
+@Stmt_EnumCase {lex' AlexRawToken_Stmt_EnumCase}
+@Stmt_Enum {lex' AlexRawToken_Stmt_Enum}
+@Stmt_Finally {lex' AlexRawToken_Stmt_Finally}
 @Expr_BinaryOp_LogicalAnd {lex' AlexRawToken_Expr_BinaryOp_LogicalAnd}
 @attrGroups {lex' AlexRawToken_attrGroups}
 @flags {lex' AlexRawToken_flags}
@@ -541,7 +557,17 @@ tokens :-
 -- > `AlexUserState` /must/ be defined in the user's program
 --
 -- [1]: https://haskell-alex.readthedocs.io/en/latest/api.html#the-monaduserstate-wrapper
-data AlexUserState = AlexUserState { filepath :: FilePath, additional_repo_info :: Common.AdditionalRepoInfo } deriving ( Show )
+-- fully_qualified_names : every \\A\\B\\C name the parser met in code ( an inline `use` ), newest first
+-- hoisted_stmts : statements met inside expressions that belong at the top of the file
+-- ( an anonymous class : `new class { .. }` ), newest first
+data AlexUserState = AlexUserState
+    {
+        filepath :: FilePath,
+        additional_repo_info :: Common.AdditionalRepoInfo,
+        fully_qualified_names :: [ (String, Location) ],
+        hoisted_stmts :: [ Ast.Stmt ]
+    }
+    deriving ( Show )
 
 -- | According to [the docs][1] (emphasis mine):
 --
@@ -550,7 +576,7 @@ data AlexUserState = AlexUserState { filepath :: FilePath, additional_repo_info 
 --
 -- [1]: https://haskell-alex.readthedocs.io/en/latest/api.html#the-monaduserstate-wrapper
 alexInitUserState :: AlexUserState
-alexInitUserState = AlexUserState "<unknown>" (Common.AdditionalRepoInfo [] [] Nothing [])
+alexInitUserState = AlexUserState "<unknown>" (Common.AdditionalRepoInfo [] [] Nothing []) [] []
 
 -- | getter of the AlexUserState
 -- this is w.r.t to alexGetUserState :: Alex AlexUserState
@@ -568,7 +594,25 @@ getFilePath = filepath <$> alexGetUserState
 setFilePath :: FilePath -> Alex ()
 setFilePath fp = do
   state <- alexGetUserState
-  alexSetUserState (AlexUserState { filepath = fp, additional_repo_info = additional_repo_info state })
+  alexSetUserState (state { filepath = fp })
+
+-- | remember a fully qualified name met in code ( see 'fully_qualified_names' )
+addFullyQualifiedName :: String -> Location -> Alex ()
+addFullyQualifiedName name loc = do
+  state <- alexGetUserState
+  alexSetUserState (state { fully_qualified_names = (name, loc) : fully_qualified_names state })
+
+getFullyQualifiedNames :: Alex [ (String, Location) ]
+getFullyQualifiedNames = fully_qualified_names <$> alexGetUserState
+
+-- | move a statement to the top of the file ( see 'hoisted_stmts' )
+hoistStmt :: Ast.Stmt -> Alex ()
+hoistStmt stmt = do
+  state <- alexGetUserState
+  alexSetUserState (state { hoisted_stmts = stmt : hoisted_stmts state })
+
+getHoistedStmts :: Alex [ Ast.Stmt ]
+getHoistedStmts = Data.List.reverse . hoisted_stmts <$> alexGetUserState
 
 -- *********
 -- *       *
@@ -722,6 +766,13 @@ data AlexRawToken
      | AlexRawToken_EXPR_BINOP_AND  -- ^ Reserved Keyword
      | AlexRawToken_EXPR_UNOP_NOT   -- ^ Reserved Keyword
      | AlexRawToken_Expr_NullsafePropertyFetch
+     | AlexRawToken_Expr_NullsafeMethodCall
+     | AlexRawToken_Expr_BitwiseNot
+     | AlexRawToken_Expr_AssignRef
+     | AlexRawToken_scalarType
+     | AlexRawToken_Stmt_EnumCase
+     | AlexRawToken_Stmt_Enum
+     | AlexRawToken_Stmt_Finally
      | AlexRawToken_Expr_BinaryOp_LogicalAnd
      | AlexRawToken_attrGroups
      | AlexRawToken_flags
@@ -920,5 +971,5 @@ tokStrValue t = case (tokenRaw t) of { (AlexRawToken_STR s) -> (unquote s); _ ->
 -- *          *
 -- ************
 runAlex' :: Alex a -> FilePath -> Common.AdditionalRepoInfo -> String -> Either String a
-runAlex' a fp additionalInfo input = runAlex input (setFilePath fp >> alexSetUserState (AlexUserState fp additionalInfo) >> a)
+runAlex' a fp additionalInfo input = runAlex input (setFilePath fp >> alexSetUserState (AlexUserState fp additionalInfo [] []) >> a)
 }

@@ -22,8 +22,8 @@ import qualified JavaParserActions
 -- *******************
 import Data.Maybe
 import Data.Either
-import Data.List ( map, foldl', intercalate, init, last, concatMap, filter, null, dropWhile )
-import Data.Map ( empty, fromList, toList, Map )
+import Data.List ( map, foldl', intercalate, init, last, concatMap, filter, null, dropWhile, reverse )
+import Data.Map ( empty, fromList, fromListWith, toList, Map )
 
 }
 
@@ -205,6 +205,13 @@ import Data.Map ( empty, fromList, toList, Map )
 'Expr_BinaryOp_Identical' { AlexTokenTag AlexRawToken_EXPR_BINOP_IS _ }
 'Expr_BinaryOp_NotIdentical' { AlexTokenTag AlexRawToken_EXPR_BINOP_ISNOT _ }
 'Expr_NullsafePropertyFetch' { AlexTokenTag AlexRawToken_Expr_NullsafePropertyFetch _ }
+'Expr_NullsafeMethodCall' { AlexTokenTag AlexRawToken_Expr_NullsafeMethodCall _ }
+'Expr_BitwiseNot' { AlexTokenTag AlexRawToken_Expr_BitwiseNot _ }
+'Expr_AssignRef' { AlexTokenTag AlexRawToken_Expr_AssignRef _ }
+'scalarType' { AlexTokenTag AlexRawToken_scalarType _ }
+'Stmt_EnumCase' { AlexTokenTag AlexRawToken_Stmt_EnumCase _ }
+'Stmt_Enum' { AlexTokenTag AlexRawToken_Stmt_Enum _ }
+'Stmt_Finally' { AlexTokenTag AlexRawToken_Stmt_Finally _ }
 'Expr_BinaryOp_LogicalAnd' { AlexTokenTag AlexRawToken_Expr_BinaryOp_LogicalAnd _ }
 'attrGroups' { AlexTokenTag AlexRawToken_attrGroups _ }
 'flags' { AlexTokenTag AlexRawToken_flags _ }
@@ -296,11 +303,10 @@ STR    { AlexTokenTag (AlexRawToken_STR    s) _ }
 -- *                   *
 -- *********************
 program: stmts
-{
-    Ast.Root
+{% getFullyQualifiedNames >>= \names -> getHoistedStmts >>= \hoisted -> return Ast.Root
     {
         Ast.filename = "",
-        Ast.stmts = instrumentedNativeFunctions ++ $1
+        Ast.stmts = instrumentedNativeFunctions ++ fullyQualifiedUses names ++ hoisted ++ $1
     }
 }
 
@@ -333,7 +339,16 @@ ID      { tokIDValue $1 } |
 'var'   { "var"         } |
 'type'  { "type"        } |
 'args'  { "args"        } |
-'null'  { "null"        }
+'null'  { "null"        } |
+-- native ast field names that are also valid php names ( `$left`, `$alias`, .. )
+'left'  { "left"        } |
+'right' { "right"       } |
+'alias' { "alias"       } |
+'expr'  { "expr"        } |
+'cond'  { "cond"        } |
+'stmts' { "stmts"       } |
+'uses'  { "uses"        } |
+'extends' { "extends"   }
 
 empty_array: 'array' '(' ')' { Nothing }
 
@@ -500,10 +515,11 @@ stmt_switch:
 -- * stmt_cont *
 -- *           *
 -- *************
+-- `break 2` : Ast.StmtBreak has no level, a plain break
 stmt_break:
 'Stmt_Break' loc
 '('
-    ID ':' 'null'
+    ID ':' ornull(exp)
 ')'
 {
     Ast.StmtBreak (Ast.StmtBreakContent $2)
@@ -543,7 +559,7 @@ stmt_trycatch:
 '('
     'stmts' ':' stmts
     ID ':' stmts
-    ID ':' 'null'
+    ID ':' stmt_finally
 ')'
 {
     Ast.StmtIf $ Ast.StmtIfContent
@@ -553,11 +569,46 @@ stmt_trycatch:
             Token.constIntValue = 1,
             Token.constIntLocation = $2
         },
-        Ast.stmtIfBody = $6,
+        Ast.stmtIfBody = $6 ++ $12,
         Ast.stmtElseBody = [],
         Ast.stmtIfLocation = $2
     }
 }
+
+-- direct dhscanner subtree creation: Ast.StmtClass ( the cases are its data members, as a ts enum )
+stmt_enum:
+'Stmt_Enum' loc
+'('
+    'attrGroups' ':' attrGroups
+    'name' ':' identifier
+    'scalarType' ':' type
+    'implements' ':' possibly_empty_arrayof(numbered_implements)
+    'stmts' ':' stmts
+')'
+{
+    stmtEnum $6 $9 $18
+}
+
+-- direct dhscanner subtree creation: Ast.StmtAssign ( `case A = 'a'` : A = 'a' ; a pure case `case A` : A = 'A' )
+stmt_enum_case:
+'Stmt_EnumCase' loc
+'('
+    'attrGroups' ':' attrGroups
+    'name' ':' identifier
+    'expr' ':' ornull(exp)
+')'
+{
+    Ast.StmtAssign $ Ast.StmtAssignContent
+    {
+        Ast.stmtAssignLhs = Ast.VarSimple $ Ast.VarSimpleContent $ Token.VarName $9,
+        Ast.stmtAssignRhs = fromMaybe (Ast.ExpStr $ Ast.ExpStrContent $ Token.ConstStr (Token.content $9) (Token.location $9)) $12
+    }
+}
+
+-- | the finally body runs after the try body ( no finally : nothing )
+stmt_finally:
+'null' { [] } |
+'Stmt_Finally' loc '(' 'stmts' ':' stmts ')' { $6 }
 
 -- **************
 -- *            *
@@ -806,6 +857,8 @@ stmt_class_const { $1 } |
 stmt_break     { $1 } |
 stmt_static    { $1 } |
 stmt_trycatch  { $1 } |
+stmt_enum      { $1 } |
+stmt_enum_case { $1 } |
 stmt_function  { $1 } |
 stmt_return    { $1 }
 
@@ -946,7 +999,7 @@ identifier { $1 } |
 'NullableType' loc '(' 'type' ':' type ')' { $6 } |
 -- `A|B` : the first member stands for the union ( `?A` above keeps `A` too )
 'UnionType' loc '(' ID ':' arrayof(numbered(type)) ')' { case $6 of { (t:_) -> t; [] -> Token.Named "any" $2 } } |
-'Name_FullyQualified' loc '(' 'name' ':' tokenID ')' { Token.Named $6 $2 } |
+'Name_FullyQualified' loc '(' 'name' ':' tokenID ')' {% fullyQualified $6 $2 >> return (Token.Named $6 $2) } |
 Name { $1 }
 
 param_default_value:
@@ -1061,6 +1114,21 @@ stmt_class:
     }
 } 
 
+-- direct dhscanner subtree creation: Ast.StmtClass ( hoisted to the top of the file by exp_new )
+anonymous_class:
+'Stmt_Class' loc
+'('
+    'attrGroups' ':' attrGroups
+    'flags' ':' flags
+    'name' ':' 'null'
+    'extends' ':' type
+    'implements' ':' possibly_empty_arrayof(numbered_implements)
+    'stmts' ':' stmts
+')'
+{
+    anonymousClass $2 $6 $15 $21
+}
+
 -- ************
 -- *          *
 -- * stmt_exp *
@@ -1165,12 +1233,11 @@ var_simple:
     }
 } |
 'Name_FullyQualified' loc '(' 'name' ':' tokenID ')'
-{
-    Ast.VarSimple $ Ast.VarSimpleContent $ Token.VarName $ Token.Named
+{% fullyQualified $6 $2 >> return (Ast.VarSimple $ Ast.VarSimpleContent $ Token.VarName $ Token.Named
     {
         Token.content = $6,
         Token.location = $2
-    }
+    })
 }
 
 
@@ -1306,6 +1373,8 @@ var_subscript { $1 }
 
 assign_op:
 'Expr_Assign'          { Nothing } |
+-- `$a = &$b` : the alias is not modeled, a plain assignment
+'Expr_AssignRef'       { Nothing } |
 'Expr_AssignOp_Div'    { Nothing } |
 'Expr_AssignOp_Plus'   { Nothing } |
 'Expr_AssignOp_Mul'    { Nothing } |
@@ -1410,6 +1479,14 @@ numbered_exp: INT ':' exp { $3 }
 -- ***********
 exp_not:
 'Expr_BooleanNot' loc
+'('
+    'expr' ':' exp
+')'
+{
+    $6
+} |
+-- `~e` : transparent, as `!e`
+'Expr_BitwiseNot' loc
 '('
     'expr' ':' exp
 ')'
@@ -1831,14 +1908,28 @@ exp_kwclass:
 exp_null_safe_prop_fetch:
 'Expr_NullsafePropertyFetch' loc
 '('
-    'var' ':' var
+    'var' ':' exp
     'name' ':' identifier
 ')'
 {
     Ast.ExpVar $ Ast.ExpVarContent $ Ast.VarField $ Ast.VarFieldContent
     {
-        Ast.varFieldLhs = Ast.ExpVar (Ast.ExpVarContent $6),
+        Ast.varFieldLhs = $6,
         Ast.varFieldName = Token.FieldName $9,
+        Ast.varFieldLocation = $2
+    }
+} |
+-- `$o?->$k` : a dynamic name, lowered as the plain `$o->$k` ( var_field3 )
+'Expr_NullsafePropertyFetch' loc
+'('
+    'var' ':' exp
+    'name' ':' exp
+')'
+{
+    Ast.ExpVar $ Ast.ExpVarContent $ Ast.VarField $ Ast.VarFieldContent
+    {
+        Ast.varFieldLhs = $6,
+        Ast.varFieldName = Token.FieldName (Token.Named "popo" $2),
         Ast.varFieldLocation = $2
     }
 }
@@ -2031,12 +2122,13 @@ exp_array:
 var_list:
 'Expr_List' loc
 '('
-    'items' ':' possibly_empty_arrayof(numbered(array_item))
+    'items' ':' possibly_empty_arrayof(numbered(ornull(array_item)))
 ')'
 {
     Ast.VarField $ Ast.VarFieldContent
     {
-        Ast.varFieldLhs = JavaParserActions.instrumentationCall "arrayify" $2 $6,
+        -- a skipped slot ( `[ , $b ] = ..` ) stays a null, so the later items keep their positions
+        Ast.varFieldLhs = JavaParserActions.instrumentationCall "arrayify" $2 (Data.List.map (fromMaybe (JavaParserActions.expNull $2)) $6),
         Ast.varFieldName = Token.FieldName $ Token.Named
         {
             Token.content = "arrayify",
@@ -2210,6 +2302,12 @@ operator loc
 exp_new:
 'Expr_New' loc
 '('
+    'class' ':' anonymous_class
+    'args' ':' args
+')'
+{% hoistStmt (Ast.StmtClass $6) >> return (anonymousNew $2 $6 $9) } |
+'Expr_New' loc
+'('
     'class' ':' exp
     'args' ':' args
 ')' 
@@ -2266,22 +2364,27 @@ exp_method_call:
 'Expr_MethodCall' loc
 '('
     'var' ':' exp
-    'name' ':' named
+    'name' ':' method_name
     'args' ':' args
 ')' 
 {
-    Ast.ExpCallContent
-    {
-        Ast.callee = Ast.ExpVar $ Ast.ExpVarContent $ Ast.VarField $ Ast.VarFieldContent
-        {
-            Ast.varFieldLhs = $6,
-            Ast.varFieldName = Token.FieldName $9,
-            Ast.varFieldLocation = $2
-        },
-        Ast.args = $12,
-        Ast.expCallLocation = $2
-    }
+    methodCall $2 $6 $9 $12
+} |
+-- `$o?->m()` : the null short circuit is not modeled ( as exp_null_safe_prop_fetch )
+'Expr_NullsafeMethodCall' loc
+'('
+    'var' ':' exp
+    'name' ':' method_name
+    'args' ':' args
+')'
+{
+    methodCall $2 $6 $9 $12
 }
+
+-- | `$o->m()` : Left m ; `$o->{e}()` / `$o->$v()` : Right e
+method_name:
+identifier { Left $1 } |
+exp { Right $1 }
 
 exp_variable:
 'Expr_Variable' loc
@@ -2292,9 +2395,6 @@ exp_variable:
     Token.Named $6 $2
 }
 
-exp_static_call_name:
-identifier   { $1 } |
-exp_variable { $1 }
 
 -- **************************
 -- *                        *
@@ -2305,21 +2405,11 @@ exp_static_method_call:
 'Expr_StaticCall' loc
 '('
     'class' ':' exp
-    'name' ':' exp_static_call_name
+    'name' ':' method_name
     'args' ':' args
 ')'
 {
-    Ast.ExpCallContent
-    {
-        Ast.callee = Ast.ExpVar $ Ast.ExpVarContent $ Ast.VarField $ Ast.VarFieldContent
-        {
-            Ast.varFieldLhs = $6,
-            Ast.varFieldName = Token.FieldName $9,
-            Ast.varFieldLocation = $2
-        },
-        Ast.args = $12,
-        Ast.expCallLocation = $2
-    }
+    methodCall $2 $6 $9 $12
 }
 
 -- ********
@@ -2568,6 +2658,40 @@ methodify' :: Token.ClassName -> [ Token.SuperName ] -> [ Ast.Exp ] -> Ast.Stmt 
 methodify' c supers annotations (Ast.StmtMethod m) = Just (Ast.stmtMethodName m, m { Ast.hostingClassName = c, Ast.hostingClassSupers = supers, Ast.hostingClassAnnotations = annotations } )
 methodify' _ _ _ _ = Nothing
 
+-- | a method call on `receiver`. A constant name ( `$o->{'get'}()` ) is that
+-- method ; any other name expression ( `$o->{$verb}()`, `$o->$m()` ) calls the
+-- method `<dhscanner-instrumentation>[dynamic-method]`, with the name expression
+-- appended as the last arg ( the real args keep their positions )
+methodCall :: Location -> Ast.Exp -> Either Token.Named Ast.Exp -> [ Ast.Exp ] -> Ast.ExpCallContent
+methodCall loc receiver (Right (Ast.ExpStr (Ast.ExpStrContent (Token.ConstStr v l)))) args = methodCall loc receiver (Left (Token.Named v l)) args
+methodCall loc receiver (Right e) args = methodCall' loc receiver (Token.Named "<dhscanner-instrumentation>[dynamic-method]" loc) (args ++ [ e ])
+methodCall loc receiver (Left name) args = methodCall' loc receiver name args
+
+methodCall' :: Location -> Ast.Exp -> Token.Named -> [ Ast.Exp ] -> Ast.ExpCallContent
+methodCall' loc receiver name args = Ast.ExpCallContent
+    {
+        Ast.callee = Ast.ExpVar $ Ast.ExpVarContent $ Ast.VarField $ Ast.VarFieldContent
+        {
+            Ast.varFieldLhs = receiver,
+            Ast.varFieldName = Token.FieldName name,
+            Ast.varFieldLocation = loc
+        },
+        Ast.args = args,
+        Ast.expCallLocation = loc
+    }
+
+-- | `\A\B\C` in code is an inline `use A\B\C` : remember it ( a single part
+-- name, `\count(..)`, stays a plain name )
+fullyQualified :: String -> Location -> Alex ()
+fullyQualified name loc = case backslashed [ name ] of { (_:_:_) -> addFullyQualifiedName name loc; _ -> return () }
+
+-- | one `use A\B\C as <the name as written>` per fully qualified name met, so
+-- the name in code binds as if imported ( and 1st party ones get mapped by
+-- withFirstPartyImports like any use )
+-- ( located at the first occurrence )
+fullyQualifiedUses :: [ (String, Location) ] -> [ Ast.Stmt ]
+fullyQualifiedUses names = [ Ast.StmtImport (useItem [ name ] (Token.Named name loc) loc) | (name, loc) <- Data.Map.toList (Data.Map.fromListWith (\_ older -> older) (Data.List.reverse names)) ]
+
 -- use A\B\C [ as D ] binds C ( or D ) : source A.B , specific C ( as a java import a.b.C )
 useItem :: [ String ] -> Token.Named -> Location -> Ast.StmtImportContent
 useItem parts' alias loc = let parts = backslashed parts' in Ast.StmtImportContent
@@ -2603,6 +2727,42 @@ nestedImports' (Ast.StmtBlock b) = nestedImports (Ast.stmtBlockContent b)
 nestedImports' _ = []
 
 -- a class without extends has 'extends: null' ( type -> tokenID "null" )
+-- | `new class extends B { .. }` : a class named after its location, `<anonymous-class>[L_C]`
+anonymousClass :: Location -> [ Ast.Exp ] -> Token.Named -> [ Ast.Stmt ] -> Ast.StmtClassContent
+anonymousClass loc annotations extends stmts = Ast.StmtClassContent
+    {
+        Ast.stmtClassName = name,
+        Ast.stmtClassSupers = classSupers extends,
+        Ast.stmtClassDataMembers = Ast.DataMembers Data.Map.empty,
+        Ast.stmtClassMethods = Ast.Methods $ Data.Map.fromList $ methodify name (classSupers extends) annotations stmts
+    }
+    where name = Token.ClassName (Token.Named ("<anonymous-class>[" ++ show (Location.lineStart loc) ++ "_" ++ show (Location.colStart loc) ++ "]") loc)
+
+-- | `new class { .. }( args )` constructs the hoisted class by its name
+anonymousNew :: Location -> Ast.StmtClassContent -> [ Ast.Exp ] -> Ast.Exp
+anonymousNew loc c args = Ast.ExpCall $ Ast.ExpCallContent
+    {
+        Ast.callee = Ast.ExpVar $ Ast.ExpVarContent $ Ast.VarField $ Ast.VarFieldContent {
+            Ast.varFieldLhs = Ast.ExpVar $ Ast.ExpVarContent $ Ast.VarSimple $ Ast.VarSimpleContent $ Token.VarName $ Token.getClassNameToken (Ast.stmtClassName c),
+            Ast.varFieldName = Token.FieldName $ Token.Named "__construct" loc,
+            Ast.varFieldLocation = loc
+        },
+        Ast.args = args,
+        Ast.expCallLocation = loc
+    }
+
+-- | an enum is a class whose data members are its cases ; its methods are as a class's
+stmtEnum :: [ Ast.Exp ] -> Token.Named -> [ Ast.Stmt ] -> Ast.Stmt
+stmtEnum annotations name stmts = Ast.StmtClass $ Ast.StmtClassContent
+    {
+        Ast.stmtClassName = Token.ClassName name,
+        Ast.stmtClassSupers = [],
+        Ast.stmtClassDataMembers = Ast.DataMembers $ Data.Map.fromList [ (Ast.dataMemberName m, m) | m <- cases ],
+        Ast.stmtClassMethods = Ast.Methods $ Data.Map.fromList $ methodify (Token.ClassName name) [] annotations stmts
+    }
+    where
+        cases = [ Ast.DataMember (Token.MemberName v) Nothing (Just rhs) [] | Ast.StmtAssign (Ast.StmtAssignContent (Ast.VarSimple (Ast.VarSimpleContent (Token.VarName v))) rhs) <- stmts ]
+
 classSupers :: Token.Named -> [ Token.SuperName ]
 classSupers t = if Token.content t == "null" then [] else [ Token.SuperName t ]
 
