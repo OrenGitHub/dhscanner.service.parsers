@@ -436,7 +436,7 @@ stmt_function:
     {
         Ast.stmtFuncReturnType = Just (varme (Token.Named "any" $2)),
         Ast.stmtFuncName = Token.FuncName $12,
-        Ast.stmtFuncParams = $15,
+        Ast.stmtFuncParams = Data.List.map snd $15,
         Ast.stmtFuncBody = $21,
         Ast.stmtFuncAnnotations = $6,
         Ast.stmtFuncLocation = $2
@@ -457,6 +457,7 @@ stmt_cont:
     Ast.StmtContinue (Ast.StmtContinueContent $2)
 }
 
+-- a case is its cond ( absent for `default` ) then its body
 case:
 'Stmt_Case' loc
 '('
@@ -464,11 +465,11 @@ case:
     'stmts' ':' stmts
 ')'
 {
-    Nothing
+    (case $6 of { Nothing -> []; Just cond -> [ Ast.StmtExp cond ] }) ++ $9
 }
 
-numbered_case: INT ':' case { Nothing }
-cases: 'array' '(' listof(numbered_case) ')' { Nothing }
+numbered_case: INT ':' case { $3 }
+cases: empty_array { [] } | 'array' '(' listof(numbered_case) ')' { $3 }
 
 declare_item:
 'DeclareItem' loc
@@ -507,7 +508,7 @@ stmt_switch:
     ID ':' cases
 ')'
 {
-    Ast.StmtExp $6
+    Ast.StmtBlock $ Ast.StmtBlockContent (Ast.StmtExp $6 : Data.List.concatMap id $9) $2
 }
 
 -- *************
@@ -753,7 +754,8 @@ stmt_traituse:
 {
     case $6 of {
         [] -> Ast.StmtContinue $ Ast.StmtContinueContent $2;
-        (head:_) -> Ast.StmtExp head
+        [trait] -> Ast.StmtExp trait;
+        traits -> Ast.StmtBlock $ Ast.StmtBlockContent (Data.List.map Ast.StmtExp traits) $2
     }
 }
 
@@ -769,7 +771,7 @@ stmt_trait:
     {
         Ast.stmtClassName = Token.ClassName $9,
         Ast.stmtClassSupers = [],
-        Ast.stmtClassDataMembers = Ast.DataMembers Data.Map.empty,
+        Ast.stmtClassDataMembers = dataMembers $12,
         Ast.stmtClassMethods = Ast.Methods $ Data.Map.fromList $ methodify (Token.ClassName $9) [] $6 $12
     }
 }
@@ -971,14 +973,15 @@ property_item:
     }
 }
 
+-- | whether any modifier is set ( `flags: 0` is none )
 flag:
-ID             { Nothing } |
-INT            { Nothing } |
-ID '(' INT ')' { Nothing }
+ID             { True } |
+INT            { tokIntValue $1 /= 0 } |
+ID '(' INT ')' { True }
 
 flags:
-flag { Nothing } |
-flag '|' flags { Nothing }
+flag { $1 } |
+flag '|' flags { True }
 
 stmt_data_member:
 'Stmt_Property' loc
@@ -1028,16 +1031,17 @@ param:
     optional(hooks)
 ')'
 {
-    Ast.Param
+    -- a param with a modifier ( `public Post $post` ) is promoted
+    ( $9, Ast.Param
     {
         Ast.paramName = Token.ParamName $ Token.Named $26 $22,
         Ast.paramNominalType = Just (varme (paramType $12 $22)),
         paramSerialIdx = 15555,
         paramAnnotations = $6
-    }
+    } )
 }
 
-numbered_param: INT ':' param { $3 { Ast.paramSerialIdx = fromIntegral (tokIntValue $1) } }
+numbered_param: INT ':' param { (fst $3, (snd $3) { Ast.paramSerialIdx = fromIntegral (tokIntValue $1) }) }
 
 params: 'array' '(' ')' { [] } | 'array' '(' listof(numbered_param) ')' { $3 }
 
@@ -1057,12 +1061,12 @@ stmt_method:
     'stmts' ':' ornull(stmts)
 ')'
 {
-    Ast.StmtMethod $ Ast.StmtMethodContent
+    withPromotedFields $2 $18 $ Ast.StmtMethod $ Ast.StmtMethodContent
     {
         Ast.stmtMethodReturnType = Just (varme (Token.Named "any" $2)),
         Ast.stmtMethodName = Token.MethodName $15,
-        Ast.stmtMethodParams = $18,
-        Ast.stmtMethodBody = case $24 of { Nothing -> []; Just _stmts -> _stmts },
+        Ast.stmtMethodParams = Data.List.map snd $18,
+        Ast.stmtMethodBody = promoted $18 ++ (case $24 of { Nothing -> []; Just _stmts -> _stmts }),
         Ast.stmtMethodAnnotations = $6,
         Ast.stmtMethodLocation = $2,
         Ast.hostingClassName = Token.ClassName (Token.Named "not_a_real_class_name" $2),
@@ -1108,9 +1112,9 @@ stmt_class:
     Ast.StmtClass $ Ast.StmtClassContent
     {
         Ast.stmtClassName = Token.ClassName $12,
-        Ast.stmtClassSupers = classSupers $15,
-        Ast.stmtClassDataMembers = Ast.DataMembers Data.Map.empty,
-        Ast.stmtClassMethods = Ast.Methods $ Data.Map.fromList $ methodify (Token.ClassName $12) (classSupers $15) $6 $21
+        Ast.stmtClassSupers = classSupers $15 ++ traitSupers $21,
+        Ast.stmtClassDataMembers = dataMembers $21,
+        Ast.stmtClassMethods = Ast.Methods $ Data.Map.fromList $ methodify (Token.ClassName $12) (classSupers $15 ++ traitSupers $21) $6 $21
     }
 } 
 
@@ -1957,7 +1961,7 @@ exp_arrow:
 {
     Ast.ExpLambda $ Ast.ExpLambdaContent
     {
-        Ast.expLambdaParams = $15,
+        Ast.expLambdaParams = Data.List.map snd $15,
         Ast.expLambdaBody = [Ast.StmtExp $21],
         Ast.expLambdaLocation = $2
     }
@@ -2171,7 +2175,7 @@ exp_lambda:
 {
     Ast.ExpLambda $ Ast.ExpLambdaContent
     {
-        Ast.expLambdaParams = $15,
+        Ast.expLambdaParams = Data.List.map snd $15,
         Ast.expLambdaBody = $24,
         Ast.expLambdaLocation = $2
     }
@@ -2570,15 +2574,17 @@ arr_helper :: Ast.Exp -> Ast.Exp -> Maybe Ast.Exp
 arr_helper e1 e2 = case (arr_fst e1) of { Just (obj,loc) -> arr_helper' loc obj e2; _ -> Nothing }
 
 -- | `'k' => v` keeps its constant key as a keyword arg of `<dhscanner-instrumentation>[arrayify]`
--- ( kb_keyword_arg_for_call ), as the C# `dictify` members ; any other item
--- is its value alone
+-- ( kb_keyword_arg_for_call ), as the C# `dictify` members ; any other key
+-- ( `E::class => [ .. ]` ) keeps its pair as `<dhscanner-instrumentation>[array-item]( key, value )`,
+-- and an item without a key is its value alone
 arrayItem :: Location -> Maybe Ast.Exp -> Ast.Exp -> Ast.Exp
 arrayItem loc (Just (Ast.ExpStr (Ast.ExpStrContent key))) value = Ast.ExpKwArg $ Ast.ExpKwArgContent {
     Ast.expKwArgName = Token.constStrValue key,
     Ast.expKwArgValue = value,
     Ast.expKwArgLocation = loc
 }
-arrayItem _ _ value = value
+arrayItem loc (Just key) value = JavaParserActions.instrumentationCall "array-item" loc [ key, value ]
+arrayItem _ Nothing value = value
 
 normalize_expr_array_method :: [Ast.Exp] -> Maybe Ast.Exp
 normalize_expr_array_method [e1,e2] = arr_helper e1 e2
@@ -2652,7 +2658,12 @@ instrumentedNativeFunctions = [
 -- every method carries its hosting class and that class's supers ( as JavaParserActions.stmtClass' )
 -- the class's own attributes annotate each of its methods ( as in java / c# )
 methodify :: Token.ClassName -> [ Token.SuperName ] -> [ Ast.Exp ] -> [ Ast.Stmt ] -> [(Token.MethodName, Ast.StmtMethodContent)]
-methodify c supers annotations stmts = catMaybes $ Data.List.map (methodify' c supers annotations) stmts
+methodify c supers annotations stmts = Data.List.concatMap (methodify'' c supers annotations) stmts
+
+-- | a constructor comes with the fields of its promoted params ( 'withPromotedFields' )
+methodify'' :: Token.ClassName -> [ Token.SuperName ] -> [ Ast.Exp ] -> Ast.Stmt -> [(Token.MethodName, Ast.StmtMethodContent)]
+methodify'' c supers annotations (Ast.StmtBlock b) = catMaybes [ methodify' c supers annotations m | m@(Ast.StmtMethod _) <- Ast.stmtBlockContent b ]
+methodify'' c supers annotations stmt = maybeToList (methodify' c supers annotations stmt)
 
 methodify' :: Token.ClassName -> [ Token.SuperName ] -> [ Ast.Exp ] -> Ast.Stmt -> Maybe (Token.MethodName, Ast.StmtMethodContent)
 methodify' c supers annotations (Ast.StmtMethod m) = Just (Ast.stmtMethodName m, m { Ast.hostingClassName = c, Ast.hostingClassSupers = supers, Ast.hostingClassAnnotations = annotations } )
@@ -2733,7 +2744,7 @@ anonymousClass loc annotations extends stmts = Ast.StmtClassContent
     {
         Ast.stmtClassName = name,
         Ast.stmtClassSupers = classSupers extends,
-        Ast.stmtClassDataMembers = Ast.DataMembers Data.Map.empty,
+        Ast.stmtClassDataMembers = dataMembers stmts,
         Ast.stmtClassMethods = Ast.Methods $ Data.Map.fromList $ methodify name (classSupers extends) annotations stmts
     }
     where name = Token.ClassName (Token.Named ("<anonymous-class>[" ++ show (Location.lineStart loc) ++ "_" ++ show (Location.colStart loc) ++ "]") loc)
@@ -2762,6 +2773,62 @@ stmtEnum annotations name stmts = Ast.StmtClass $ Ast.StmtClassContent
     }
     where
         cases = [ Ast.DataMember (Token.MemberName v) Nothing (Just rhs) [] | Ast.StmtAssign (Ast.StmtAssignContent (Ast.VarSimple (Ast.VarSimpleContent (Token.VarName v))) rhs) <- stmts ]
+
+-- | a promoted constructor param ( `public Post $post` ) is, by the
+--   language, the property `post` assigned the param : `$this->post = $post;`
+promoted :: [ (Bool, Ast.Param) ] -> [ Ast.Stmt ]
+promoted params = [ promote (Token.getParamNameToken (Ast.paramName p)) | (True, p) <- params ]
+
+promote :: Token.Named -> Ast.Stmt
+promote p = Ast.StmtAssign $ Ast.StmtAssignContent
+    {
+        Ast.stmtAssignLhs = Ast.VarField $ Ast.VarFieldContent
+        {
+            Ast.varFieldLhs = Ast.ExpVar $ Ast.ExpVarContent $ Ast.VarSimple $ Ast.VarSimpleContent $ Token.VarName $ Token.Named "this" (Token.location p),
+            Ast.varFieldName = Token.FieldName p,
+            Ast.varFieldLocation = Token.location p
+        },
+        Ast.stmtAssignRhs = Ast.ExpVar $ Ast.ExpVarContent $ Ast.VarSimple $ Ast.VarSimpleContent $ Token.VarName p
+    }
+
+-- | a constructor with promoted params also declares their fields, typed by
+--   the params, as a typescript parameter property does : the constructor
+--   and the declarations, in one block ( 'dataMembers' and 'methodify' look in it )
+withPromotedFields :: Location -> [ (Bool, Ast.Param) ] -> Ast.Stmt -> Ast.Stmt
+withPromotedFields loc params method = case [ promotedField p | (True, p) <- params ] of
+    [] -> method
+    fields -> Ast.StmtBlock $ Ast.StmtBlockContent (method : fields) loc
+
+promotedField :: Ast.Param -> Ast.Stmt
+promotedField p = Ast.StmtVardec $ Ast.StmtVardecContent
+    {
+        Ast.stmtVardecName = Token.VarName (Token.getParamNameToken (Ast.paramName p)),
+        Ast.stmtVardecNominalType = Ast.paramNominalType p,
+        Ast.stmtVardecInitValue = Nothing,
+        Ast.stmtVardecLocation = Token.location (Token.getParamNameToken (Ast.paramName p))
+    }
+
+-- | the properties of a class body ( stmt_data_member : a block of
+--   property items ) : `protected $p = v;` is the data member `p`, init `v`
+dataMembers :: [ Ast.Stmt ] -> Ast.DataMembers
+dataMembers stmts = Ast.DataMembers $ Data.Map.fromList [ (Ast.dataMemberName m, m) | m <- Data.List.concatMap dataMembers' stmts ]
+
+dataMembers' :: Ast.Stmt -> [ Ast.DataMember ]
+dataMembers' (Ast.StmtBlock (Ast.StmtBlockContent stmts _)) = [ dataMember v | Ast.StmtVardec v <- stmts ]
+dataMembers' _ = []
+
+dataMember :: Ast.StmtVardecContent -> Ast.DataMember
+dataMember v = Ast.DataMember (Token.MemberName (Token.getVarNameToken (Ast.stmtVardecName v))) (Ast.stmtVardecNominalType v) (Ast.stmtVardecInitValue v) []
+
+-- | `use T1, T2;` in a class body ( stmt_traituse ) : the traits count as
+--   supers, so a method a trait brings is looked up like an inherited one
+traitSupers :: [ Ast.Stmt ] -> [ Token.SuperName ]
+traitSupers = Data.List.concatMap traitSupers'
+
+traitSupers' :: Ast.Stmt -> [ Token.SuperName ]
+traitSupers' (Ast.StmtExp (Ast.ExpVar (Ast.ExpVarContent (Ast.VarSimple (Ast.VarSimpleContent (Token.VarName t)))))) = [ Token.SuperName t ]
+traitSupers' (Ast.StmtBlock (Ast.StmtBlockContent stmts _)) = traitSupers stmts
+traitSupers' _ = []
 
 classSupers :: Token.Named -> [ Token.SuperName ]
 classSupers t = if Token.content t == "null" then [] else [ Token.SuperName t ]
