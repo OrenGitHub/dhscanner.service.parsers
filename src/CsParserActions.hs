@@ -55,7 +55,41 @@ location fp l1 c1 l2 c2 = Location {
 root :: Location -> [ Ast.Stmt ] -> Ast.Root
 root loc stmts = Ast.Root {
     Ast.filename = Location.filename loc,
-    Ast.stmts = concatMap unnamespace stmts
+    Ast.stmts = instrumentedNativeTypes ++ concatMap unnamespace stmts
+}
+
+-- *****************************
+-- *                           *
+-- * instrumented native types *
+-- *                           *
+-- *****************************
+-- The scalar types of `System` ( an id, a number, a flag, a date ) need no
+-- `using`, and the C# keywords ( `int`, `bool`, .. ) are aliases of them. As
+-- the ts parser does for Request / URL ( TsParserActions.instrumentedNativeTypes ),
+-- every file gets synthetic imports, as if it began with
+--
+--     using Guid = System.Guid;
+--     using int = System.Int32;
+--
+-- so a param `Guid itemId` resolves to the stable fqn `System.Guid` ( an
+-- ASP.NET endpoint binds it by that type, so it cannot carry text ). The
+-- synthetic nodes are located at line / col 0 ( not from source ).
+instrumentedNativeTypes :: [ Ast.Stmt ]
+instrumentedNativeTypes = map (uncurry instrumentSystemType) (
+    [ (t, t) | t <- [ "Guid", "DateTime", "DateTimeOffset", "DateOnly", "TimeOnly", "TimeSpan",
+                      "Boolean", "Byte", "SByte", "Int16", "UInt16", "Int32", "UInt32", "Int64", "UInt64",
+                      "Single", "Double", "Decimal" ] ] ++
+    [ ("bool", "Boolean"), ("byte", "Byte"), ("sbyte", "SByte"), ("short", "Int16"), ("ushort", "UInt16"),
+      ("int", "Int32"), ("uint", "UInt32"), ("long", "Int64"), ("ulong", "UInt64"),
+      ("float", "Single"), ("double", "Double"), ("decimal", "Decimal") ])
+
+-- | `using alias = System.name;`
+instrumentSystemType :: String -> String -> Ast.Stmt
+instrumentSystemType alias name = Ast.StmtImport $ Ast.StmtImportContent {
+    Ast.stmtImportSource = Ast.ImportThirdParty (Ast.ImportThirdPartyContent "System"),
+    Ast.stmtImportSpecific = Just (Ast.ImportSpecific name),
+    Ast.stmtImportAlias = Just (Ast.ImportAlias alias),
+    Ast.stmtImportLocation = Location "" 0 0 0 0
 }
 
 unnamespace :: Ast.Stmt -> [ Ast.Stmt ]
