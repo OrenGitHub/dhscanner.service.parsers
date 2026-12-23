@@ -232,6 +232,50 @@ firstPartyImport' known i (Ast.ImportThirdParty (Ast.ImportThirdPartyContent src
     }
 firstPartyImport' _ i _ _ = i
 
+-- ***********************
+-- *                     *
+-- * withJavaLangImports *
+-- *                     *
+-- ***********************
+-- The types of `java.lang` ( `String`, `Integer`, `Object`, .. ) need no
+-- import, and the primitives ( `int`, `boolean`, .. ) are their unboxed
+-- twins. As the c# parser does for `System` ( CsParserActions.instrumentedNativeTypes ),
+-- every file gets synthetic imports, as if it began with
+--
+--     import java.lang.String;
+--     import java.lang.Integer as int;
+--
+-- so a param `String requestBody` resolves to the stable fqn `java.lang.String`
+-- instead of 'Unknown' : a call `toJsonNode( requestBody )` then binds
+-- `toJsonNode( String )`, never its overload `toJsonNode( Path )`.
+-- A name the file already binds wins, as in java : an explicit import
+-- ( or a 1st party same package one, so it runs after withFirstPartyImports )
+-- or a class the file declares. The synthetic nodes are located at line / col 0
+-- ( not from source ).
+withJavaLangImports :: Ast.Root -> Ast.Root
+withJavaLangImports root = root { Ast.stmts = implicit ++ Ast.stmts root }
+    where
+        bound = [ n | Ast.StmtImport i <- Ast.stmts root, Just (Ast.ImportSpecific n) <- [ Ast.stmtImportSpecific i ] ] ++
+                [ n | Ast.StmtImport i <- Ast.stmts root, Just (Ast.ImportAlias n) <- [ Ast.stmtImportAlias i ] ] ++
+                [ n | Ast.StmtClass c <- Ast.stmts root, Token.ClassName (Token.Named n _) <- [ Ast.stmtClassName c ] ]
+        implicit = [ instrumentJavaLangType alias name | (alias, name) <- javaLangTypes, alias `notElem` bound ]
+
+javaLangTypes :: [ (String, String) ]
+javaLangTypes =
+    [ (t, t) | t <- [ "String", "CharSequence", "StringBuilder", "Object", "Class", "Number",
+                      "Boolean", "Byte", "Short", "Integer", "Long", "Float", "Double", "Character" ] ] ++
+    [ ("boolean", "Boolean"), ("byte", "Byte"), ("short", "Short"), ("int", "Integer"),
+      ("long", "Long"), ("float", "Float"), ("double", "Double"), ("char", "Character") ]
+
+-- | `import java.lang.name` bound as `alias`
+instrumentJavaLangType :: String -> String -> Ast.Stmt
+instrumentJavaLangType alias name = Ast.StmtImport $ Ast.StmtImportContent {
+    Ast.stmtImportSource = Ast.ImportThirdParty (Ast.ImportThirdPartyContent "java.lang"),
+    Ast.stmtImportSpecific = Just (Ast.ImportSpecific name),
+    Ast.stmtImportAlias = Just (Ast.ImportAlias alias),
+    Ast.stmtImportLocation = Location "" 0 0 0 0
+}
+
 -- **************
 -- *            *
 -- * stmtVardec *
