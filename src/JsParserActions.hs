@@ -12,6 +12,8 @@ module JsParserActions where
 import qualified Ast
 import qualified Token
 import Location
+import qualified Common
+import qualified TsParserActions
 
 -- *******************
 -- *                 *
@@ -19,6 +21,8 @@ import Location
 -- *                 *
 -- *******************
 import Data.Maybe ( fromMaybe )
+import Data.List ( isPrefixOf, find )
+import qualified Data.Set
 import Text.Read ( readMaybe )
 
 -- ******************************************************************
@@ -185,15 +189,25 @@ metaProperty loc metaName propertyName = instrumentationCall "metaproperty" loc 
 -- * object literal keys *
 -- *                     *
 -- ***********************
--- | the value of an object literal property. A method ( `query(frame) { .. }` )
--- keeps its name as param 0 of its lambda, like the TypeScript lowering
--- ( `lambdame'` ), so `frame` is param 1 and a rule can tell `query` from
--- `permissions`. Other values are kept as they are.
-objectProperty :: Maybe Token.Named -> Bool -> Ast.Exp -> Ast.Exp
-objectProperty (Just name) True (Ast.ExpLambda lambda) = Ast.ExpLambda $ lambda {
+-- | an object literal property, like the TypeScript lowering :
+--
+--   * a method ( `query(frame) { .. }` ) is its lambda, its name prepended
+--     as param 0 ( `lambdame'` ) , so `frame` is param 1 ;
+--   * a keyed value ( `getZip: storage.getZip` , `'a-b': x` , `{ readBackup }` )
+--     is `<dhscanner-instrumentation>[kv]( key, value )` , the key a string ;
+--   * a computed or numeric key keeps the bare value.
+objectProperty :: Location -> Maybe Token.Named -> Bool -> Ast.Exp -> Ast.Exp
+objectProperty _ (Just name) True (Ast.ExpLambda lambda) = Ast.ExpLambda $ lambda {
     Ast.expLambdaParams = methodNameParam name : Ast.expLambdaParams lambda
 }
-objectProperty _ _ value = value
+objectProperty loc (Just name) _ value = instrumentationCall "kv" loc [ keyStr name, value ]
+objectProperty _ Nothing _ value = value
+
+keyStr :: Token.Named -> Ast.Exp
+keyStr name = Ast.ExpStr $ Ast.ExpStrContent (Token.ConstStr (Token.content name) (Token.location name))
+
+namedOfConstStr :: Token.ConstStr -> Token.Named
+namedOfConstStr str = Token.Named { Token.content = Token.constStrValue str, Token.location = Token.constStrLocation str }
 
 methodNameParam :: Token.Named -> Ast.Param
 methodNameParam name = Ast.Param {
@@ -202,3 +216,68 @@ methodNameParam name = Ast.Param {
     Ast.paramSerialIdx = 174,
     Ast.paramAnnotations = []
 }
+
+-- ********************
+-- *                  *
+-- * local requires   *
+-- *                  *
+-- ********************
+-- | `const x = require( './f' )` / `require( '../d/f' )` : a module of the
+-- repo is a 1st party import ( `Ast.ImportLocalFile` ) , so calls through
+-- `x` reach the file's functions. The path is relative to the requiring
+-- file ( like the TypeScript imports, `TsParserActions.relativeTo` ) and
+-- names the first repo file of `f`, `f.js`, `f.cjs`, `f.mjs`, `f.ts`,
+-- `f/index.js`, `f/index.ts`. Anything else stays 3rd party.
+withLocalRequires :: Common.AdditionalRepoInfo -> Ast.Root -> Ast.Root
+withLocalRequires repoInfo root = root {
+    Ast.stmts = map (localRequire (Data.Set.fromList (Common.filenames repoInfo))) (Ast.stmts root)
+}
+
+localRequire :: Data.Set.Set String -> Ast.Stmt -> Ast.Stmt
+localRequire known (Ast.StmtImport content) = Ast.StmtImport content {
+    Ast.stmtImportSource = resolveRequire known (Location.filename (Ast.stmtImportLocation content)) (Ast.stmtImportSource content)
+}
+localRequire known (Ast.StmtBlock block) = Ast.StmtBlock block {
+    Ast.stmtBlockContent = map (localRequire known) (Ast.stmtBlockContent block)
+}
+localRequire _ stmt = stmt
+
+resolveRequire :: Data.Set.Set String -> FilePath -> Ast.ImportSource -> Ast.ImportSource
+resolveRequire known importer (Ast.ImportThirdParty (Ast.ImportThirdPartyContent required))
+    | isRelativeRequire required = case find (`Data.Set.member` known) (requireCandidates (TsParserActions.relativeTo importer required)) of
+        Just file -> Ast.ImportLocal (Ast.ImportLocalFile file)
+        Nothing -> Ast.ImportThirdParty (Ast.ImportThirdPartyContent required)
+resolveRequire _ _ source = source
+
+isRelativeRequire :: String -> Bool
+isRelativeRequire required = "./" `isPrefixOf` required || "../" `isPrefixOf` required
+
+requireCandidates :: String -> [ String ]
+requireCandidates resolved = [ resolved ++ ext | ext <- [ "", ".js", ".cjs", ".mjs", ".ts", "/index.js", "/index.ts" ] ]
+
+-- ******************
+-- *                *
+-- * module.exports *
+-- *                *
+-- ******************
+-- | `module.exports = X` ( a statement of the module's top level ) is
+-- `<dhscanner-instrumentation>[module_exports]( X )` : the value the module
+-- gives a `require` of it. Nothing reads `module.exports` back, so no data
+-- flow goes missing ; a rule finds the exported value by the call.
+withModuleExports :: Ast.Root -> Ast.Root
+withModuleExports root = root { Ast.stmts = map moduleExports (Ast.stmts root) }
+
+moduleExports :: Ast.Stmt -> Ast.Stmt
+moduleExports stmt@(Ast.StmtAssign assign) = case Ast.stmtAssignLhs assign of
+    Ast.VarField field | isModuleExports field -> stmtExp (instrumentationCall "module_exports" (Ast.varFieldLocation field) [ Ast.stmtAssignRhs assign ])
+    _ -> stmt
+moduleExports (Ast.StmtBlock block) = Ast.StmtBlock block {
+    Ast.stmtBlockContent = map moduleExports (Ast.stmtBlockContent block)
+}
+moduleExports stmt = stmt
+
+isModuleExports :: Ast.VarFieldContent -> Bool
+isModuleExports field = case (Ast.varFieldLhs field, Ast.varFieldName field) of
+    (Ast.ExpVar (Ast.ExpVarContent (Ast.VarSimple (Ast.VarSimpleContent (Token.VarName m)))), Token.FieldName e) ->
+        Token.content m == "module" && Token.content e == "exports"
+    _ -> False

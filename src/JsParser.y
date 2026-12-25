@@ -22,7 +22,7 @@ import qualified JsParserActions as Actions
 -- *******************
 import Data.Maybe
 import Data.Either
-import Data.List ( map, isPrefixOf )
+import Data.List ( map )
 import Data.Map ( fromList )
 import System.FilePath
 
@@ -1174,10 +1174,11 @@ propertyKind:
 'init' { () } |
 ID { () }
 
--- the key's name when it is a plain identifier ( a method keeps it )
+-- the key's name when it is an identifier or a string ( a computed or a
+-- numeric key has none )
 propertyKey:
 identifier { Just $1 } |
-str        { Nothing } |
+str        { Just (Actions.namedOfConstStr $1) } |
 exp_int    { Nothing } |
 var_field  { Nothing }
 
@@ -1193,7 +1194,7 @@ property:
     'loc' ':' location
 '}'
 {
-    Actions.objectProperty $8 $24 $16
+    Actions.objectProperty $32 $8 $24 $16
 }
 
 objectProperty:
@@ -2097,26 +2098,6 @@ dec_function:
 unquote :: String -> String
 unquote s = let n = length s in take (n-2) (drop 1 s)
 
-takeParentDir :: FilePath -> FilePath
-takeParentDir = takeDirectory
-
-joinPaths :: FilePath -> FilePath -> FilePath
-joinPaths = (</>)
-
-addJsExt :: FilePath -> FilePath
-addJsExt = addExtension "js"
-
-resolveImport :: FilePath -> FilePath -> FilePath
-resolveImport importedFrom content = addJsExt (joinPaths (takeParentDir importedFrom) content)
-
-require7 :: Token.Named -> String -> Location -> Ast.Stmt
-require7 v imported loc = Ast.StmtImport $ Ast.StmtImportContent {
-    Ast.stmtImportSource = ImportThirdParty (ImportThirdPartyContent (resolveImport (Location.filename loc) imported)),
-    Ast.stmtImportSpecific = Nothing,
-    Ast.stmtImportAlias = Just (Ast.ImportAlias (Token.content v)),
-    Ast.stmtImportLocation = loc
-}
-
 require6 :: Token.Named -> String -> Location -> Ast.Stmt
 require6 v imported loc = Ast.StmtImport $ Ast.StmtImportContent {
     Ast.stmtImportSource = ImportThirdParty (ImportThirdPartyContent imported),
@@ -2126,10 +2107,9 @@ require6 v imported loc = Ast.StmtImport $ Ast.StmtImportContent {
 }
 
 require5 :: Token.ConstStr -> Token.Named -> Maybe Ast.Stmt
-require5 (Token.ConstStr value loc) v = case "./" `isPrefixOf` value of {
-    False -> Just (require6 v value loc);
-    True -> Just (require7 v value loc)
-}
+-- the raw module path : a relative one is resolved against the repo's files
+-- after parsing ( JsParserActions.withLocalRequires )
+require5 (Token.ConstStr value loc) v = Just (require6 v value loc)
 
 require'''' :: [ Ast.Exp ] -> Token.Named -> Maybe Ast.Stmt
 require'''' [ (Ast.ExpStr (Ast.ExpStrContent s)) ] v = require5 s v
@@ -2153,7 +2133,18 @@ require' call v = case (Ast.callee call) of {
 
 require :: Maybe Ast.Exp -> Token.Named -> Maybe Ast.Stmt
 require (Just (Ast.ExpCall call)) v = require' call v
+require (Just (Ast.ExpVar (Ast.ExpVarContent (Ast.VarField (Ast.VarFieldContent (Ast.ExpCall call) (Token.FieldName field) _))))) v = requireField call (Token.content field) v
 require _ _ = Nothing
+
+-- | `require( m ).default` is the module ( its ES default export ) ;
+--   `require( m ).y` imports the name `y` of `m` under the declared name
+requireField :: Ast.ExpCallContent -> String -> Token.Named -> Maybe Ast.Stmt
+requireField call "default" v = require' call v
+requireField call field v = fmap (requireSpecific field) (require' call v)
+
+requireSpecific :: String -> Ast.Stmt -> Ast.Stmt
+requireSpecific field (Ast.StmtImport content) = Ast.StmtImport content { Ast.stmtImportSpecific = Just (Ast.ImportSpecific field) }
+requireSpecific _ stmt = stmt
 
 non_require :: Token.Named -> Maybe Ast.Exp -> Location -> Ast.Stmt
 non_require v init loc = Ast.StmtVardec $ Ast.StmtVardecContent {
@@ -2210,6 +2201,6 @@ parseError t = alexError' (tokenLoc t)
 -- *              *
 -- ****************
 parseProgram :: Common.SourceCodeFilePath -> Common.SourceCodeContent -> Common.AdditionalRepoInfo -> Either String Ast.Root
-parseProgram (Common.SourceCodeFilePath fp) (Common.SourceCodeContent content) additionalInfo = runAlex' parse fp additionalInfo content
+parseProgram (Common.SourceCodeFilePath fp) (Common.SourceCodeContent content) additionalInfo = Actions.withModuleExports . Actions.withLocalRequires additionalInfo <$> runAlex' parse fp additionalInfo content
 }
 
