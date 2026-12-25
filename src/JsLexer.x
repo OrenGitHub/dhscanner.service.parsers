@@ -149,8 +149,10 @@ import Common
 @shorthand = \"shorthand\"
 @method = \"method\"
 @Property = \"Property\"
+@SpreadElement = \"SpreadElement\"
 @AssignmentPattern = \"AssignmentPattern\"
 @LogicalExpression = \"LogicalExpression\"
+@ConditionalExpression = \"ConditionalExpression\"
 @ArrayPattern = \"ArrayPattern\"
 @elements = \"elements\"
 @ObjectPattern = \"ObjectPattern\"
@@ -159,8 +161,10 @@ import Common
 @handler = \"handler\"
 @finalizer = \"finalizer\"
 @AwaitExpression = \"AwaitExpression\"
+@ImportExpression = \"ImportExpression\"
 @CatchClause = \"CatchClause\"
 @param = \"param\"
+@options = \"options\"
 @ArrayExpression = \"ArrayExpression\"
 @OP_AND = \"&&\"
 @UnaryExpression = \"UnaryExpression\"
@@ -170,6 +174,34 @@ import Common
 @QUOTED_NULL = \"null\"
 @declaration = \"declaration\"
 @ExportDefaultDeclaration = \"ExportDefaultDeclaration\"
+@ExportNamedDeclaration = \"ExportNamedDeclaration\"
+@ClassDeclaration = \"ClassDeclaration\"
+@ClassExpression = \"ClassExpression\"
+@REST_ELEMENT = \"RestElement\"
+@SWITCH_STATEMENT = \"SwitchStatement\"
+@SWITCH_CASE = \"SwitchCase\"
+@KW_DISCRIMINANT = \"discriminant\"
+@KW_CASES = \"cases\"
+@BREAK_STATEMENT = \"BreakStatement\"
+@CONTINUE_STATEMENT = \"ContinueStatement\"
+@KW_LABEL = \"label\"
+@KW_RE_REGEX = \"regex\"
+@KW_RE_PATTERN = \"pattern\"
+@KW_RE_FLAGS = \"flags\"
+@superClass = \"superClass\"
+@ClassBody = \"ClassBody\"
+@PropertyDefinition = \"PropertyDefinition\"
+@MethodDefinition = \"MethodDefinition\"
+@static = \"static\"
+@ThisExpression = \"ThisExpression\"
+@this = \"this\"
+@Super = \"Super\"
+@PrivateIdentifier = \"PrivateIdentifier\"
+@MetaProperty = \"MetaProperty\"
+@meta = \"meta\"
+@TaggedTemplateExpression = \"TaggedTemplateExpression\"
+@tag = \"tag\"
+@quasi = \"quasi\"
 -- last keywords first part
 
 -- **************
@@ -180,9 +212,14 @@ import Common
 
 @KW_STMT_IF     = \"IfStatement\"
 @KW_STMT_FOR    = \"ForStatement\"
+@WhileStatement = \"WhileStatement\"
+@ForOfStatement = \"ForOfStatement\"
+@ForInStatement = \"ForInStatement\"
 @KW_STMT_BLOCK  = \"BlockStatement\"
 @KW_STMT_RETURN = \"ReturnStatement\"
 @KW_STMT_EXP    = \"ExpressionStatement\"
+@ThrowStatement = \"ThrowStatement\"
+@DoWhileStatement = \"DoWhileStatement\"
 
 -- ***************
 -- *             *
@@ -208,6 +245,7 @@ import Common
 @KW_OP_LT       = \"\<\"
 @KW_OP_GT       = \"\>\"
 @KW_OP_EQ       = \"==\"
+@KW_OP_EQ_STRICT = \"===\"
 @KW_OP_ASSIGN   = \"=\"
 @KW_OP_TIMES    = \"\*\"
 @KW_OP_PLUS     = \"\+\"
@@ -221,6 +259,8 @@ import Common
 -- ************
 @DIGIT = 0-9
 @INT   = @DIGIT+
+-- a non integral number literal ( `0.75`, `1.5e-3` )
+@FLOAT = @DIGIT+ \. @DIGIT+ ([eE] [\-\+]? @DIGIT+)?
 
 -- ***************
 -- *             *
@@ -234,10 +274,14 @@ import Common
 @DQUOTE = \\\"
 @NQUOTE = [^\"\']*
 @MQUOTE = [^\"]*
-@ID = (@QUOTE)(@MQUOTE)(@QUOTE)
+-- one char of a JSON string : anything but a quote or a backslash, or an
+-- escape ; the raw of a '..' literal has no bare single quote
+@JSON_CHAR = [^\"\\] | \\.
+@SQ_CHAR = [^\"\'\\] | \\.
+@ID = (@QUOTE)(@JSON_CHAR)*(@QUOTE)
 @QUOTED_INT = (@QUOTE)(@INT)(@QUOTE)
-@QUOTED_STR_S = (@QUOTE)(@SQUOTE)(@NQUOTE)(@SQUOTE)(@QUOTE)
-@QUOTED_STR_D = (@QUOTE)(@DQUOTE)(@NQUOTE)(@DQUOTE)(@QUOTE) 
+@QUOTED_STR_S = (@QUOTE)(@SQUOTE)(@JSON_CHAR)*(@SQUOTE)(@QUOTE)
+@QUOTED_STR_D = (@QUOTE)(@DQUOTE)(@JSON_CHAR)*(@DQUOTE)(@QUOTE)
 @QUOTED_STR = (@QUOTED_STR_S)|(@QUOTED_STR_D)
 @QUOTED_BOOL = (@QUOTE)(true)(@QUOTE)|(@QUOTE)(false)(@QUOTE)
 
@@ -367,8 +411,10 @@ tokens :-
 @shorthand {lex' AlexRawToken_shorthand}
 @method {lex' AlexRawToken_method}
 @Property {lex' AlexRawToken_Property}
+@SpreadElement {lex' AlexRawToken_SpreadElement}
 @AssignmentPattern {lex' AlexRawToken_AssignmentPattern}
 @LogicalExpression {lex' AlexRawToken_LogicalExpression}
+@ConditionalExpression {lex' AlexRawToken_ConditionalExpression}
 @ArrayPattern {lex' AlexRawToken_ArrayPattern}
 @elements {lex' AlexRawToken_elements}
 @ObjectPattern {lex' AlexRawToken_ObjectPattern}
@@ -377,8 +423,10 @@ tokens :-
 @handler {lex' AlexRawToken_handler}
 @finalizer {lex' AlexRawToken_finalizer}
 @AwaitExpression {lex' AlexRawToken_AwaitExpression}
+@ImportExpression {lex' AlexRawToken_ImportExpression}
 @CatchClause {lex' AlexRawToken_CatchClause}
 @param {lex' AlexRawToken_param}
+@options {lex' AlexRawToken_options}
 @ArrayExpression {lex' AlexRawToken_ArrayExpression}
 @OP_AND {lex' AlexRawToken_OP_AND}
 @UnaryExpression {lex' AlexRawToken_UnaryExpression}
@@ -388,6 +436,36 @@ tokens :-
 @QUOTED_NULL {lex' AlexRawToken_QUOTED_NULL}
 @declaration {lex' AlexRawToken_declaration}
 @ExportDefaultDeclaration {lex' AlexRawToken_ExportDefaultDeclaration}
+@ExportNamedDeclaration {lex' AlexRawToken_ExportNamedDeclaration}
+@ClassDeclaration {lex' AlexRawToken_ClassDeclaration}
+@ClassExpression {lex' AlexRawToken_ClassExpression}
+@REST_ELEMENT {lex' AlexRawToken_REST_ELEMENT}
+@SWITCH_STATEMENT {lex' AlexRawToken_SWITCH_STATEMENT}
+@SWITCH_CASE {lex' AlexRawToken_SWITCH_CASE}
+@KW_DISCRIMINANT {lex' AlexRawToken_KW_DISCRIMINANT}
+@KW_CASES {lex' AlexRawToken_KW_CASES}
+@BREAK_STATEMENT {lex' AlexRawToken_BREAK_STATEMENT}
+@CONTINUE_STATEMENT {lex' AlexRawToken_CONTINUE_STATEMENT}
+@KW_LABEL {lex' AlexRawToken_KW_LABEL}
+@KW_RE_REGEX {lex' AlexRawToken_RE_REGEX}
+@KW_RE_PATTERN {lex' AlexRawToken_RE_PATTERN}
+@KW_RE_FLAGS {lex' AlexRawToken_RE_FLAGS}
+@superClass {lex' AlexRawToken_superClass}
+@ClassBody {lex' AlexRawToken_ClassBody}
+@PropertyDefinition {lex' AlexRawToken_PropertyDefinition}
+@MethodDefinition {lex' AlexRawToken_MethodDefinition}
+@static {lex' AlexRawToken_static}
+@ThisExpression {lex' AlexRawToken_ThisExpression}
+@this {lex' AlexRawToken_this}
+@Super {lex' AlexRawToken_Super}
+@PrivateIdentifier {lex' AlexRawToken_PrivateIdentifier}
+@MetaProperty {lex' AlexRawToken_MetaProperty}
+@meta {lex' AlexRawToken_meta}
+@TaggedTemplateExpression {lex' AlexRawToken_TaggedTemplateExpression}
+@tag {lex' AlexRawToken_tag}
+@quasi {lex' AlexRawToken_quasi}
+@ThrowStatement {lex' AlexRawToken_ThrowStatement}
+@DoWhileStatement {lex' AlexRawToken_DoWhileStatement}
 -- last keywords second part
 
 -- *********
@@ -396,9 +474,9 @@ tokens :-
 -- *       *
 -- *********
 
-@QUOTED_INT  { lex' AlexRawToken_QUOTED_INT  }
-@QUOTED_STR  { lex' AlexRawToken_QUOTED_STR  }
-@QUOTED_BOOL { lex' AlexRawToken_QUOTED_BOOL }
+@QUOTED_INT  { lex  AlexRawToken_QUOTED_INT   }
+@QUOTED_STR  { lex  AlexRawToken_QUOTED_STR   }
+@QUOTED_BOOL { lex  AlexRawToken_QUOTED_BOOL  }
 
 -- ***************
 -- *             *
@@ -423,6 +501,9 @@ tokens :-
 
 @KW_STMT_IF       { lex' AlexRawToken_STMT_IF       }
 @KW_STMT_FOR      { lex' AlexRawToken_STMT_FOR      }
+@WhileStatement   { lex' AlexRawToken_WhileStatement }
+@ForOfStatement   { lex' AlexRawToken_ForOfStatement }
+@ForInStatement   { lex' AlexRawToken_ForInStatement }
 @KW_STMT_BLOCK    { lex' AlexRawToken_STMT_BLOCK    }
 @KW_STMT_RETURN   { lex' AlexRawToken_STMT_RETURN   }
 @KW_STMT_EXP      { lex' AlexRawToken_STMT_EXP      }
@@ -437,6 +518,7 @@ tokens :-
 @KW_OP_LT       { lex' AlexRawToken_OP_LT       }
 @KW_OP_GT       { lex' AlexRawToken_OP_GT       }
 @KW_OP_EQ       { lex' AlexRawToken_OP_EQ       }
+@KW_OP_EQ_STRICT { lex' AlexRawToken_OP_EQ      }
 @KW_OP_ASSIGN   { lex' AlexRawToken_OP_ASSIGN   }
 @KW_OP_TIMES    { lex' AlexRawToken_OP_TIMES    }
 @KW_OP_PLUS     { lex' AlexRawToken_OP_PLUS     }
@@ -459,6 +541,7 @@ tokens :-
 
 @ID        { lex  AlexRawToken_ID                 }
 @INT       { lex (AlexRawToken_INT . round. read) }
+@FLOAT     { lex AlexRawToken_FLOAT }
 .          { lexicalError                         }
 
 {
@@ -518,6 +601,7 @@ data AlexTokenTag
 data AlexRawToken
 
      = AlexRawToken_INT Int         -- ^ locations and numbers
+     | AlexRawToken_FLOAT String    -- ^ a non integral number, as written
      | AlexRawToken_ID String       -- ^ including constant strings
 
      -- ***************
@@ -614,8 +698,10 @@ data AlexRawToken
      | AlexRawToken_shorthand
      | AlexRawToken_method
      | AlexRawToken_Property
+     | AlexRawToken_SpreadElement
      | AlexRawToken_AssignmentPattern
      | AlexRawToken_LogicalExpression
+     | AlexRawToken_ConditionalExpression
      | AlexRawToken_ArrayPattern
      | AlexRawToken_elements
      | AlexRawToken_ObjectPattern
@@ -624,8 +710,10 @@ data AlexRawToken
      | AlexRawToken_handler
      | AlexRawToken_finalizer
      | AlexRawToken_AwaitExpression
+     | AlexRawToken_ImportExpression
      | AlexRawToken_CatchClause
      | AlexRawToken_param
+     | AlexRawToken_options
      | AlexRawToken_ArrayExpression
      | AlexRawToken_OP_AND
      | AlexRawToken_UnaryExpression
@@ -635,6 +723,36 @@ data AlexRawToken
      | AlexRawToken_QUOTED_NULL
      | AlexRawToken_declaration
      | AlexRawToken_ExportDefaultDeclaration
+     | AlexRawToken_ExportNamedDeclaration
+     | AlexRawToken_ClassDeclaration
+     | AlexRawToken_ClassExpression
+     | AlexRawToken_REST_ELEMENT
+     | AlexRawToken_SWITCH_STATEMENT
+     | AlexRawToken_SWITCH_CASE
+     | AlexRawToken_KW_DISCRIMINANT
+     | AlexRawToken_KW_CASES
+     | AlexRawToken_BREAK_STATEMENT
+     | AlexRawToken_CONTINUE_STATEMENT
+     | AlexRawToken_KW_LABEL
+     | AlexRawToken_RE_REGEX
+     | AlexRawToken_RE_PATTERN
+     | AlexRawToken_RE_FLAGS
+     | AlexRawToken_superClass
+     | AlexRawToken_ClassBody
+     | AlexRawToken_PropertyDefinition
+     | AlexRawToken_MethodDefinition
+     | AlexRawToken_static
+     | AlexRawToken_ThisExpression
+     | AlexRawToken_this
+     | AlexRawToken_Super
+     | AlexRawToken_PrivateIdentifier
+     | AlexRawToken_MetaProperty
+     | AlexRawToken_meta
+     | AlexRawToken_TaggedTemplateExpression
+     | AlexRawToken_tag
+     | AlexRawToken_quasi
+     | AlexRawToken_ThrowStatement
+     | AlexRawToken_DoWhileStatement
      -- last keywords third part
 
      -- *********
@@ -643,9 +761,9 @@ data AlexRawToken
      -- *       *
      -- *********
 
-     | AlexRawToken_QUOTED_INT      -- ^ Reserved Keyword
-     | AlexRawToken_QUOTED_STR      -- ^ Reserved Keyword
-     | AlexRawToken_QUOTED_BOOL     -- ^ Reserved Keyword
+     | AlexRawToken_QUOTED_INT String -- ^ a quoted int, with its quotes
+     | AlexRawToken_QUOTED_STR String -- ^ a quoted string literal's raw form, with its quotes
+     | AlexRawToken_QUOTED_BOOL String -- ^ a quoted bool, with its quotes
 
      -- *************
      -- *           *
@@ -685,6 +803,9 @@ data AlexRawToken
 
      | AlexRawToken_STMT_IF         -- ^ Reserved Keyword
      | AlexRawToken_STMT_FOR        -- ^ Reserved Keyword
+     | AlexRawToken_WhileStatement  -- ^ Reserved Keyword
+     | AlexRawToken_ForOfStatement  -- ^ Reserved Keyword
+     | AlexRawToken_ForInStatement  -- ^ Reserved Keyword
      | AlexRawToken_STMT_BLOCK      -- ^ Reserved Keyword
      | AlexRawToken_STMT_RETURN     -- ^ Reserved Keyword
      | AlexRawToken_STMT_EXP        -- ^ Reserved Keyword
@@ -797,7 +918,14 @@ tokIntValue t = case (tokenRaw t) of { AlexRawToken_INT i -> i; _ -> 0; }
 -- *            *
 -- **************
 tokIDValue :: AlexTokenTag -> String
-tokIDValue t = case (tokenRaw t) of { AlexRawToken_ID s -> s; _ -> ""; }
+tokIDValue t = case (tokenRaw t) of {
+    AlexRawToken_ID s -> s;
+    AlexRawToken_QUOTED_INT s -> s;
+    AlexRawToken_QUOTED_BOOL s -> s;
+    AlexRawToken_QUOTED_STR s -> s;
+    AlexRawToken_FLOAT s -> s;
+    _ -> "";
+}
 
 -- ************
 -- *          *

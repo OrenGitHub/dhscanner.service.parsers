@@ -13,6 +13,7 @@ import JsLexer
 import Location
 import qualified Token
 import qualified Common
+import qualified JsParserActions as Actions
 
 -- *******************
 -- *                 *
@@ -33,6 +34,7 @@ import System.FilePath
 -- *                     *
 -- ***********************
 %name parse
+%expect 0
 
 -- *************
 -- *           *
@@ -163,8 +165,10 @@ import System.FilePath
 'shorthand' { AlexTokenTag AlexRawToken_shorthand _ }
 'method' { AlexTokenTag AlexRawToken_method _ }
 'Property' { AlexTokenTag AlexRawToken_Property _ }
+'SpreadElement' { AlexTokenTag AlexRawToken_SpreadElement _ }
 'AssignmentPattern' { AlexTokenTag AlexRawToken_AssignmentPattern _ }
 'LogicalExpression' { AlexTokenTag AlexRawToken_LogicalExpression _ }
+'ConditionalExpression' { AlexTokenTag AlexRawToken_ConditionalExpression _ }
 'ArrayPattern' { AlexTokenTag AlexRawToken_ArrayPattern _ }
 'elements' { AlexTokenTag AlexRawToken_elements _ }
 'ObjectPattern' { AlexTokenTag AlexRawToken_ObjectPattern _ }
@@ -173,12 +177,42 @@ import System.FilePath
 'handler' { AlexTokenTag AlexRawToken_handler _ }
 'finalizer' { AlexTokenTag AlexRawToken_finalizer _ }
 'AwaitExpression' { AlexTokenTag AlexRawToken_AwaitExpression _ }
+'ImportExpression' { AlexTokenTag AlexRawToken_ImportExpression _ }
 'CatchClause' { AlexTokenTag AlexRawToken_CatchClause _ }
 'param' { AlexTokenTag AlexRawToken_param _ }
+'options' { AlexTokenTag AlexRawToken_options _ }
 'ArrayExpression' { AlexTokenTag AlexRawToken_ArrayExpression _ }
 'UnaryExpression' { AlexTokenTag AlexRawToken_UnaryExpression _ }
 'declaration' { AlexTokenTag AlexRawToken_declaration _ }
 'ExportDefaultDeclaration' { AlexTokenTag AlexRawToken_ExportDefaultDeclaration _ }
+'ExportNamedDeclaration' { AlexTokenTag AlexRawToken_ExportNamedDeclaration _ }
+'ClassDeclaration' { AlexTokenTag AlexRawToken_ClassDeclaration _ }
+'ClassExpression' { AlexTokenTag AlexRawToken_ClassExpression _ }
+'RestElement' { AlexTokenTag AlexRawToken_REST_ELEMENT _ }
+'SwitchStatement' { AlexTokenTag AlexRawToken_SWITCH_STATEMENT _ }
+'SwitchCase' { AlexTokenTag AlexRawToken_SWITCH_CASE _ }
+'discriminant' { AlexTokenTag AlexRawToken_KW_DISCRIMINANT _ }
+'cases' { AlexTokenTag AlexRawToken_KW_CASES _ }
+'BreakStatement' { AlexTokenTag AlexRawToken_BREAK_STATEMENT _ }
+'ContinueStatement' { AlexTokenTag AlexRawToken_CONTINUE_STATEMENT _ }
+'label' { AlexTokenTag AlexRawToken_KW_LABEL _ }
+'regex' { AlexTokenTag AlexRawToken_RE_REGEX _ }
+'pattern' { AlexTokenTag AlexRawToken_RE_PATTERN _ }
+'flags' { AlexTokenTag AlexRawToken_RE_FLAGS _ }
+'superClass' { AlexTokenTag AlexRawToken_superClass _ }
+'ClassBody' { AlexTokenTag AlexRawToken_ClassBody _ }
+'PropertyDefinition' { AlexTokenTag AlexRawToken_PropertyDefinition _ }
+'MethodDefinition' { AlexTokenTag AlexRawToken_MethodDefinition _ }
+'static' { AlexTokenTag AlexRawToken_static _ }
+'ThisExpression' { AlexTokenTag AlexRawToken_ThisExpression _ }
+'this' { AlexTokenTag AlexRawToken_this _ }
+'Super' { AlexTokenTag AlexRawToken_Super _ }
+'PrivateIdentifier' { AlexTokenTag AlexRawToken_PrivateIdentifier _ }
+'MetaProperty' { AlexTokenTag AlexRawToken_MetaProperty _ }
+'meta' { AlexTokenTag AlexRawToken_meta _ }
+'TaggedTemplateExpression' { AlexTokenTag AlexRawToken_TaggedTemplateExpression _ }
+'tag' { AlexTokenTag AlexRawToken_tag _ }
+'quasi' { AlexTokenTag AlexRawToken_quasi _ }
 -- last keywords first part
 
 -- *********
@@ -187,9 +221,9 @@ import System.FilePath
 -- *       *
 -- *********
 
-QUOTED_INT  { AlexTokenTag AlexRawToken_QUOTED_INT  _ }
-QUOTED_STR  { AlexTokenTag AlexRawToken_QUOTED_STR  _ }
-QUOTED_BOOL { AlexTokenTag AlexRawToken_QUOTED_BOOL _ }
+QUOTED_INT  { AlexTokenTag (AlexRawToken_QUOTED_INT  _) _ }
+QUOTED_STR  { AlexTokenTag (AlexRawToken_QUOTED_STR  _) _ }
+QUOTED_BOOL { AlexTokenTag (AlexRawToken_QUOTED_BOOL _) _ }
 QUOTED_NULL { AlexTokenTag AlexRawToken_QUOTED_NULL _ }
 
 -- ***************
@@ -226,11 +260,16 @@ QUOTED_NULL { AlexTokenTag AlexRawToken_QUOTED_NULL _ }
 
 'IfStatement'         { AlexTokenTag AlexRawToken_STMT_IF     _ }
 'ForStatement'        { AlexTokenTag AlexRawToken_STMT_FOR    _ }
+'WhileStatement'      { AlexTokenTag AlexRawToken_WhileStatement _ }
+'ForOfStatement'      { AlexTokenTag AlexRawToken_ForOfStatement _ }
+'ForInStatement'      { AlexTokenTag AlexRawToken_ForInStatement _ }
 'BlockStatement'      { AlexTokenTag AlexRawToken_STMT_BLOCK  _ }
 'ReturnStatement'     { AlexTokenTag AlexRawToken_STMT_RETURN _ }
 'TemplateLiteral'     { AlexTokenTag AlexRawToken_TEMPLATE_LI _ }
 'TemplateElement'     { AlexTokenTag AlexRawToken_TEMPLATE_EL _ }
 'ExpressionStatement' { AlexTokenTag AlexRawToken_STMT_EXP    _ }
+'ThrowStatement'      { AlexTokenTag AlexRawToken_ThrowStatement _ }
+'DoWhileStatement'    { AlexTokenTag AlexRawToken_DoWhileStatement _ }
 
 -- **************
 -- *            *
@@ -268,6 +307,7 @@ QUOTED_NULL { AlexTokenTag AlexRawToken_QUOTED_NULL _ }
 -- ****************************
 
 INT    { AlexTokenTag (AlexRawToken_INT  i) _ }
+FLOAT  { AlexTokenTag (AlexRawToken_FLOAT f) _ }
 ID     { AlexTokenTag (AlexRawToken_ID  id) _ }
 
 -- *************************
@@ -339,27 +379,33 @@ dec_var_tag_1:
     } 
 }
 
+arrayPatternVarElement:
+ornull(identifier) { $1 }
+
 array_pattern_vars:
 '{'
     'type' ':' 'ArrayPattern' ','
-    'elements' ':' '[' commalistof(identifier) ']' ','
+    'elements' ':' '[' commalistof(arrayPatternVarElement) ']' ','
     'loc' ':' location
 '}'
 {
-    [ Token.VarName v | v <- $9 ]
+    [ Token.VarName v | Just v <- $9 ]
 }
 
 dec_var_tag_2:
 '{'
     'type' ':' 'VariableDeclarator' ','
     'id' ':' array_pattern_vars ','
-    'init' ':' exp ','
+    'init' ':' ornull(exp) ','
     'loc' ':' location
 '}'
 {
     Ast.StmtBlock $ Ast.StmtBlockContent
     {
-        Ast.stmtBlockContent = assignify $16 $12 $8,
+        Ast.stmtBlockContent = case $12 of {
+            Nothing -> [];
+            Just initExp -> assignify $16 initExp $8
+        },
         Ast.stmtBlockLocation = $16
     }
 }
@@ -378,6 +424,25 @@ property_for_vardec:
 {
     Token.VarName $8
 }
+|
+'{'
+    'type' ':' 'Property' ','
+    'key' ':' identifier ','
+    'computed' ':' 'false' ','
+    'value' ':' object_pattern ','
+    'kind' ':' 'init' ','
+    'method' ':' 'false' ','
+    'shorthand' ':' bool ','
+    'loc' ':' location
+'}'
+{
+    Token.VarName $8
+}
+|
+restName
+{
+    Token.VarName $1
+}
 
 object_pattern:
 '{'
@@ -393,13 +458,16 @@ dec_var_tag_3:
 '{'
     'type' ':' 'VariableDeclarator' ','
     'id' ':' object_pattern ','
-    'init' ':' exp ','
+    'init' ':' ornull(exp) ','
     'loc' ':' location
 '}'
 {
     Ast.StmtBlock $ Ast.StmtBlockContent
     {
-        Ast.stmtBlockContent = assignify $16 $12 $8,
+        Ast.stmtBlockContent = case $12 of {
+            Nothing -> [];
+            Just initExp -> assignify $16 initExp $8
+        },
         Ast.stmtBlockLocation = $16
     }
 }
@@ -454,14 +522,105 @@ location:
 -- * token ID *
 -- *          *
 -- ************
+-- an identifier named like an ESTree key ( `id`, `body`, `key`, .. ) lexes
+-- as that key's token
 tokenID:
 ID       { tokIDValue $1 } |
-'end'    { "end"         } |
-'name'   { "name"        } |
-'type'   { "type"        } |
-'start'  { "start"       } |
-'params' { "<params>"    } |
-'object' { "object"      }
+'end'    { "\"end\"" } |
+'name'   { "\"name\"" } |
+'type'   { "\"type\"" } |
+'start'  { "\"start\"" } |
+'params' { "\"<params>\"" } |
+'object' { "\"object\"" } |
+'alternate' { "\"alternate\"" } |
+'args' { "\"args\"" } |
+'argument' { "\"argument\"" } |
+'arguments' { "\"arguments\"" } |
+'array' { "\"array\"" } |
+'async' { "\"async\"" } |
+'block' { "\"block\"" } |
+'body' { "\"body\"" } |
+'callee' { "\"callee\"" } |
+'column' { "\"column\"" } |
+'computed' { "\"computed\"" } |
+'cond' { "\"cond\"" } |
+'consequent' { "\"consequent\"" } |
+'cooked' { "\"cooked\"" } |
+'declaration' { "\"declaration\"" } |
+'declarations' { "\"declarations\"" } |
+'elements' { "\"elements\"" } |
+'expr' { "\"expr\"" } |
+'expression' { "\"expression\"" } |
+'expressions' { "\"expressions\"" } |
+'exprs' { "\"exprs\"" } |
+'finalizer' { "\"finalizer\"" } |
+'generator' { "\"generator\"" } |
+'handler' { "\"handler\"" } |
+'id' { "\"id\"" } |
+'imported' { "\"imported\"" } |
+'in' { "\"in\"" } |
+'init' { "\"init\"" } |
+'key' { "\"key\"" } |
+'kind' { "\"kind\"" } |
+'left' { "\"left\"" } |
+'line' { "\"line\"" } |
+'loc' { "\"loc\"" } |
+'local' { "\"local\"" } |
+'loop' { "\"loop\"" } |
+'method' { "\"method\"" } |
+'meta' { "\"meta\"" } |
+'operator' { "\"operator\"" } |
+'options' { "\"options\"" } |
+'param' { "\"param\"" } |
+'prefix' { "\"prefix\"" } |
+'properties' { "\"properties\"" } |
+'property' { "\"property\"" } |
+'quasis' { "\"quasis\"" } |
+'raw' { "\"raw\"" } |
+'returnType' { "\"returnType\"" } |
+'right' { "\"right\"" } |
+'shorthand' { "\"shorthand\"" } |
+'source' { "\"source\"" } |
+'sourceType' { "\"sourceType\"" } |
+'specifiers' { "\"specifiers\"" } |
+'static' { "\"static\"" } |
+'stmts' { "\"stmts\"" } |
+'tag' { "\"tag\"" } |
+'tail' { "\"tail\"" } |
+'test' { "\"test\"" } |
+'this' { "\"this\"" } |
+'Super' { "\"Super\"" } |
+'PrivateIdentifier' { "\"PrivateIdentifier\"" } |
+'update' { "\"update\"" } |
+'value' { "\"value\"" } |
+'var' { "\"var\"" } |
+QUOTED_BOOL { tokIDValue $1 } |
+QUOTED_INT { tokIDValue $1 } |
+'regex' { "\"regex\"" } |
+'pattern' { "\"pattern\"" } |
+'flags' { "\"flags\"" } |
+'label' { "\"label\"" } |
+'discriminant' { "\"discriminant\"" } |
+'cases' { "\"cases\"" } |
+'ForStatement' { "\"ForStatement\"" } |
+QUOTED_NULL { "\"null\"" }
+
+literalStringValue:
+tokenID { $1 } |
+QUOTED_STR { tokIDValue $1 } |
+'=' { "\"=\"" } |
+'==' { "\"==\"" } |
+'!==' { "\"!==\"" } |
+'+' { "\"+\"" } |
+'*' { "\"*\"" } |
+'<' { "\"<\"" } |
+'>' { "\">\"" } |
+'&&' { "\"&&\"" } |
+'||' { "\"||\"" } |
+'!' { "\"!\"" } |
+'ForOfStatement' { "\"ForOfStatement\"" } |
+'ForInStatement' { "\"ForInStatement\"" } |
+'WhileStatement' { "\"WhileStatement\"" }
 
 -- **************
 -- *            *
@@ -471,6 +630,19 @@ ID       { tokIDValue $1 } |
 identifier:
 '{'
     'type' ':' 'Identifier' ','
+    'name' ':' tokenID ','
+    'loc' ':' location
+'}'
+{
+    Token.Named
+    {
+        Token.content = unquote $8,
+        Token.location = $12
+    }
+}
+|
+'{'
+    'type' ':' 'PrivateIdentifier' ','
     'name' ':' tokenID ','
     'loc' ':' location
 '}'
@@ -524,6 +696,22 @@ param_2:
         Ast.paramAnnotations = []
     }
 }
+|
+'{'
+    'type' ':' 'AssignmentPattern' ','
+    'left' ':' object_pattern ','
+    'right' ':' exp ','
+    'loc' ':' location
+'}'
+{
+    Ast.Param
+    {
+        Ast.paramName = Token.ParamName (Token.Named "Moshe" $16),
+        Ast.paramNominalType = Just (varme (Token.Named "any" $16)),
+        Ast.paramSerialIdx = 0,
+        Ast.paramAnnotations = []
+    }
+}
 
 -- *********
 -- *       *
@@ -533,7 +721,7 @@ param_2:
 param_3:
 '{'
     'type' ':' 'ObjectPattern' ','
-    'properties' ':' '[' commalistof(property) ']' ','
+    'properties' ':' '[' commalistof(property_for_vardec) ']' ','
     'loc' ':' location
 '}'
 {
@@ -546,10 +734,31 @@ param_3:
     }
 }
 
+arrayPatternParamElement:
+ornull(identifier) { () }
+
+param_4:
+'{'
+    'type' ':' 'ArrayPattern' ','
+    'elements' ':' '[' commalistof(arrayPatternParamElement) ']' ','
+    'loc' ':' location
+'}'
+{
+    Ast.Param
+    {
+        Ast.paramName = Token.ParamName (Token.Named "Moshe" $14),
+        Ast.paramNominalType = Just (varme (Token.Named "any" $14)),
+        Ast.paramSerialIdx = 0,
+        Ast.paramAnnotations = []
+    }
+}
+
 param:
+paramRest { $1 } |
 param_1 { $1 } |
 param_2 { $1 } |
-param_3 { $1 }
+param_3 { $1 } |
+param_4 { $1 }
 
 -- ***********
 -- *         *
@@ -588,6 +797,22 @@ exp_binop:
     }
 }
 
+computedProperty:
+identifier { $1 } |
+exp_int    { Actions.intFieldName $1 }
+
+computedPropertyExp:
+identifier { Actions.expvarify $1 } |
+exp_int    { $1 } |
+exp_str    { $1 } |
+exp_this   { $1 } |
+exp_call   { $1 } |
+exp_binop  { $1 } |
+exp_relop  { $1 } |
+exp_conditional { $1 } |
+exp_fstring { $1 } |
+var_field  { Ast.ExpVar $ Ast.ExpVarContent $1 }
+
 -- ******************
 -- *                *
 -- * field variable *
@@ -596,9 +821,9 @@ exp_binop:
 var_field:
 '{'
     'type' ':' 'MemberExpression' ','
-    'computed' ':' bool ','
+    'computed' ':' 'false' ','
     'object' ':' exp ','
-    'property' ':' identifier ','
+    'property' ':' computedProperty ','
     'loc' ':' location
 '}'
 {
@@ -606,6 +831,22 @@ var_field:
     {
         Ast.varFieldLhs = $12,
         Ast.varFieldName = Token.FieldName $16,
+        Ast.varFieldLocation = $20
+    }
+}
+|
+'{'
+    'type' ':' 'MemberExpression' ','
+    'computed' ':' 'true' ','
+    'object' ':' exp ','
+    'property' ':' computedPropertyExp ','
+    'loc' ':' location
+'}'
+{
+    Ast.VarField $ Ast.VarFieldContent
+    {
+        Ast.varFieldLhs = $12,
+        Ast.varFieldName = Token.FieldName (Actions.named $20 "<computed>"),
         Ast.varFieldLocation = $20
     }
 }
@@ -643,13 +884,28 @@ exp_assign:
     'type' ':' 'AssignExpression' ','
     'operator' ':' operator ','
     'left' ':' var ','
-    'right' ':' exp ','
+    'right' ':' assignRhs ','
     'loc' ':' location
 '}'
 {
     Ast.StmtAssign $ Ast.StmtAssignContent
     {
         stmtAssignLhs = $12,
+        stmtAssignRhs = $16
+    }
+}
+|
+'{'
+    'type' ':' 'AssignExpression' ','
+    'operator' ':' operator ','
+    'left' ':' object_pattern ','
+    'right' ':' exp ','
+    'loc' ':' location
+'}'
+{
+    Ast.StmtAssign $ Ast.StmtAssignContent
+    {
+        stmtAssignLhs = Actions.objectPatternAssignLhs $20,
         stmtAssignRhs = $16
     }
 }
@@ -677,12 +933,22 @@ exp_assign_tag:
 str:
 '{'
     'type' ':' 'Literal' ','
-    'value' ':' ID ','
+    'value' ':' literalStringValue ','
     'raw' ':' QUOTED_STR ','
     'loc' ':' location
 '}'
 {
-    Token.ConstStr (unquote (tokIDValue $8)) $16
+    Token.ConstStr (unquote $8) $16
+}
+|
+'{'
+    'type' ':' 'Literal' ','
+    'value' ':' bool ','
+    'raw' ':' QUOTED_STR ','
+    'loc' ':' location
+'}'
+{
+    Token.ConstStr (if $8 then "true" else "false") $16
 }
 
 exp_str: str { Ast.ExpStr $ Ast.ExpStrContent $1 }
@@ -696,7 +962,7 @@ exp_int:
 '{'
     'type' ':' 'Literal' ','
     'value' ':' INT ','
-    'raw' ':' QUOTED_INT ','
+    'raw' ':' tokenID ','
     'loc' ':' location
 '}'
 {
@@ -744,12 +1010,51 @@ exp_null:
     Ast.ExpNull (Ast.ExpNullContent (Token.ConstNull $16))
 }
 
+-- direct dhscanner subtree creation: Ast.ExpVar
+exp_this:
+'{'
+    'type' ':' 'ThisExpression' ','
+    'loc' ':' location
+'}'
+{
+    Actions.expvarify (Actions.named $8 "this")
+}
+
+-- direct dhscanner subtree creation: Ast.ExpVar
+exp_super:
+'{'
+    'type' ':' 'Super' ','
+    'loc' ':' location
+'}'
+{
+    Actions.expvarify (Actions.named $8 "super")
+}
+
 -- ***************
 -- *             *
 -- * expressions *
 -- *             *
 -- ***************
 expressions: { [] } | commalistof(exp) { $1 }
+
+-- instrumented as dhscanner Ast.ExpCall
+callSpread:
+'{'
+    'type' ':' 'SpreadElement' ','
+    'argument' ':' exp ','
+    'loc' ':' location
+'}'
+{
+    Actions.instrumentationCall "spread" $12 [$8]
+}
+
+callArgument:
+exp        { $1 } |
+callSpread { $1 }
+
+callArguments:
+{ [] } |
+commalistof(callArgument) { $1 }
 
 -- ************
 -- *          *
@@ -760,7 +1065,7 @@ exp_call:
 '{'
     'type' ':' 'CallExpression' ','
     'callee' ':' exp ','
-    'arguments' ':' '[' expressions ']' ','
+    'arguments' ':' '[' callArguments ']' ','
     'loc' ':' location
 '}'
 {
@@ -777,12 +1082,16 @@ exp_call:
 -- * exp_lambda *
 -- *            *
 -- **************
+arrowBody:
+stmt { $1 } |
+exp  { Actions.stmtExp $1 }
+
 exp_lambda:
 '{'
     'type' ':' 'LambdaExpression' ','
     'id' ':' 'null' ','
     'params' ':' params ','
-    'body' ':' stmt ','
+    'body' ':' arrowBody ','
     'generator' ':' bool ','
     'expression' ':' bool ','
     'async' ':' bool ','
@@ -806,8 +1115,8 @@ fstring_element:
 '{'
     'type' ':' 'TemplateElement' ','
     'value' ':' '{'
-        'raw' ':' ID ','
-        'cooked' ':' ID
+        'raw' ':' literalStringValue ','
+        'cooked' ':' literalStringValue
     '}' ','
     'tail' ':' bool ','
     'loc' ':' location
@@ -849,7 +1158,7 @@ exp_new:
 '{'
     'type' ':' 'NewExpression' ','
     'callee' ':' exp ','
-    'arguments' ':' '[' expressions ']' ','
+    'arguments' ':' '[' callArguments ']' ','
     'loc' ':' location
 '}'
 {
@@ -861,25 +1170,54 @@ exp_new:
     }
 }
 
+propertyKind:
+'init' { () } |
+ID { () }
+
+-- the key's name when it is a plain identifier ( a method keeps it )
+propertyKey:
+identifier { Just $1 } |
+str        { Nothing } |
+exp_int    { Nothing } |
+var_field  { Nothing }
+
 property:
 '{'
     'type' ':' 'Property' ','
-    'key' ':' identifier ','
-    'computed' ':' 'false' ','
+    'key' ':' propertyKey ','
+    'computed' ':' bool ','
     'value' ':' exp ','
-    'kind' ':' 'init' ','
-    'method' ':' 'false' ','
+    'kind' ':' propertyKind ','
+    'method' ':' bool ','
     'shorthand' ':' bool ','
     'loc' ':' location
 '}'
 {
-    $16
+    Actions.objectProperty $8 $24 $16
 }
+
+objectProperty:
+property { $1 }
+
+-- instrumented as dhscanner Ast.ExpCall
+objectSpread:
+'{'
+    'type' ':' 'SpreadElement' ','
+    'argument' ':' exp ','
+    'loc' ':' location
+'}'
+{
+    Actions.instrumentationCall "spread" $12 [$8]
+}
+
+objectMember:
+objectProperty { $1 } |
+objectSpread   { $1 }
 
 exp_object:
 '{'
     'type' ':' 'ObjectExpression' ','
-    'properties' ':' '[' commalistof(property) ']' ','
+    'properties' ':' '[' objectMembers ']' ','
     'loc' ':' location
 '}'
 {
@@ -894,6 +1232,10 @@ exp_object:
         Ast.expCallLocation = $14
     }
 }
+
+objectMembers:
+{ [] } |
+commalistof(objectMember) { $1 }
 
 exp_relop:
 '{'
@@ -923,10 +1265,41 @@ exp_await:
     $8
 }
 
+-- instrumented as dhscanner Ast.ExpCall
+exp_import:
+'{'
+    'type' ':' 'ImportExpression' ','
+    'source' ':' exp ','
+    'options' ':' ornull(exp) ','
+    'loc' ':' location
+'}'
+{
+    Actions.instrumentationCall "import" $16 [$8]
+}
+
+-- instrumented as dhscanner Ast.ExpCall
+arraySpread:
+'{'
+    'type' ':' 'SpreadElement' ','
+    'argument' ':' exp ','
+    'loc' ':' location
+'}'
+{
+    Actions.instrumentationCall "spread" $12 [$8]
+}
+
+arrayElement:
+exp         { $1 } |
+arraySpread { $1 }
+
+arrayElements:
+{ [] } |
+commalistof(arrayElement) { $1 }
+
 exp_array:
 '{'
     'type' ':' 'ArrayExpression' ','
-    'elements' ':' '[' commalistof(exp) ']' ','
+    'elements' ':' '[' arrayElements ']' ','
     'loc' ':' location
 '}'
 {
@@ -950,10 +1323,14 @@ exp_unary:
     $12
 }
 
+functionId:
+'null'      { Nothing } |
+identifier  { Just $1 }
+
 exp_function:
 '{'
     'type' ':' 'FunctionExpression' ','
-    'id' ':' 'null' ','
+    'id' ':' functionId ','
     'params' ':' params ','
     'body' ':' stmt ','
     'generator' ':' bool ','
@@ -970,6 +1347,31 @@ exp_function:
     }
 }
 
+-- instrumented as dhscanner Ast.ExpCall
+exp_conditional:
+'{'
+    'type' ':' 'ConditionalExpression' ','
+    'test' ':' exp ','
+    'consequent' ':' exp ','
+    'alternate' ':' exp ','
+    'loc' ':' location
+'}'
+{
+    Actions.instrumentationCall "cond" $20 [$8, $12, $16]
+}
+
+-- instrumented as dhscanner Ast.ExpCall
+exp_assignmentPattern:
+'{'
+    'type' ':' 'AssignmentPattern' ','
+    'left' ':' identifier ','
+    'right' ':' exp ','
+    'loc' ':' location
+'}'
+{
+    Actions.instrumentationCall "assignpat" $16 [Actions.expvarify $8, $12]
+}
+
 -- *******
 -- *     *
 -- * exp *
@@ -982,26 +1384,40 @@ exp_var     { $1 } |
 exp_new     { $1 } |
 exp_bool    { $1 } |
 exp_null    { $1 } |
+exp_this    { $1 } |
+exp_super   { $1 } |
 exp_call    { $1 } |
 exp_binop   { $1 } |
 exp_array   { $1 } |
 exp_relop   { $1 } |
 exp_await   { $1 } |
+exp_import  { $1 } |
 exp_lambda  { $1 } |
 exp_unary   { $1 } |
 exp_object  { $1 } |
 exp_function { $1 } |
-exp_fstring { $1 }
+exp_fstring { $1 } |
+exp_conditional { $1 } |
+exp_assignmentPattern { $1 } |
+expClass    { $1 } |
+expFloat    { $1 } |
+expRegex    { $1 } |
+expMetaProperty { $1 } |
+expTaggedTemplate { $1 }
 
 -- ************
 -- *          *
 -- * stmt_for *
 -- *          *
 -- ************
+forInit:
+exp     { () } |
+dec_var { () }
+
 stmt_for:
 '{'
     'type' ':' 'ForStatement' ','
-    'init' ':' exp ','
+    'init' ':' forInit ','
     'test' ':' exp ','
     'update' ':' stmt ','
     'body' ':' stmt ','
@@ -1013,6 +1429,79 @@ stmt_for:
         Ast.stmtWhileCond = $12,
         Ast.stmtWhileBody = [$20],
         Ast.stmtWhileLocation = $24
+    }
+}
+
+stmt_forof:
+'{'
+    'type' ':' 'ForOfStatement' ','
+    'left' ':' dec_var ','
+    'right' ':' exp ','
+    'body' ':' stmt ','
+    tokenID ':' bool ','
+    'loc' ':' location
+'}'
+{
+    Ast.StmtWhile $ Ast.StmtWhileContent
+    {
+        Ast.stmtWhileCond = $12,
+        Ast.stmtWhileBody = [$16],
+        Ast.stmtWhileLocation = $24
+    }
+}
+
+forInLeft:
+identifier { () } |
+dec_var    { () }
+
+stmt_forin:
+'{'
+    'type' ':' 'ForInStatement' ','
+    'left' ':' forInLeft ','
+    'right' ':' exp ','
+    'body' ':' stmt ','
+    'loc' ':' location
+'}'
+{
+    Ast.StmtWhile $ Ast.StmtWhileContent
+    {
+        Ast.stmtWhileCond = $12,
+        Ast.stmtWhileBody = [$16],
+        Ast.stmtWhileLocation = $20
+    }
+}
+
+-- direct dhscanner subtree creation: Ast.StmtWhile
+stmt_while:
+'{'
+    'type' ':' 'WhileStatement' ','
+    'test' ':' exp ','
+    'body' ':' stmt ','
+    'loc' ':' location
+'}'
+{
+    Ast.StmtWhile $ Ast.StmtWhileContent
+    {
+        Ast.stmtWhileCond = $8,
+        Ast.stmtWhileBody = [$12],
+        Ast.stmtWhileLocation = $16
+    }
+}
+
+-- direct dhscanner subtree creation: Ast.StmtWhile
+stmt_doWhile:
+'{'
+    'type' ':' 'DoWhileStatement' ','
+    'body' ':' stmt ','
+    'test' ':' exp ','
+    'loc' ':' location
+'}'
+{
+    Ast.StmtWhile $ Ast.StmtWhileContent
+    {
+        Ast.stmtWhileCond = $12,
+        Ast.stmtWhileBody = [$8],
+        Ast.stmtWhileLocation = $16
     }
 }
 
@@ -1033,7 +1522,8 @@ operator:
 '<'  { Ast.TIMES } |
 '+'  { Ast.TIMES } |
 '>'  { Ast.TIMES } |
-'='  { Ast.TIMES }
+'='  { Ast.TIMES } |
+ID   { Ast.TIMES }
 
 -- ********
 -- *      *
@@ -1052,15 +1542,56 @@ bool:
 stmt_return:
 '{'
     'type' ':' 'ReturnStatement' ','
-    'argument' ':' exp ','
+    'argument' ':' returnArgument ','
     'loc' ':' location
 '}'
 {
     Ast.StmtReturn $ Ast.StmtReturnContent
     {
-        Ast.stmtReturnValue = Just $8,
+        Ast.stmtReturnValue = $8,
         Ast.stmtReturnLocation = $12
     }
+}
+
+-- the right side of an assignment, itself possibly an assignment ( `a = b = c` )
+assignRhs: exp { $1 } | returnAssign { $1 }
+
+-- `return x`, `return`, or `return x = y`
+returnArgument: ornull(exp) { $1 } | returnAssign { Just $1 }
+
+-- direct dhscanner subtree creation: Ast.ExpAssign
+returnAssign:
+'{'
+    'type' ':' 'AssignExpression' ','
+    'operator' ':' operator ','
+    'left' ':' var ','
+    'right' ':' assignRhs ','
+    'loc' ':' location
+'}'
+{
+    Actions.expAssign $20 $12 $16
+}
+|
+'{'
+    'type' ':' 'AssignExpression' ','
+    'operator' ':' operator ','
+    'left' ':' object_pattern ','
+    'right' ':' exp ','
+    'loc' ':' location
+'}'
+{
+    Actions.expAssign $20 (Actions.objectPatternAssignLhs $20) $16
+}
+
+-- instrumented as dhscanner Ast.ExpCall
+stmt_throw:
+'{'
+    'type' ':' 'ThrowStatement' ','
+    'argument' ':' exp ','
+    'loc' ':' location
+'}'
+{
+    Actions.stmtExp (Actions.instrumentationCall "throw" $12 [$8])
 }
 
 -- ***************
@@ -1206,11 +1737,41 @@ stmt_try:
         Ast.stmtBlockLocation = $20
     }
 }
+|
+'{'
+    'type' ':' 'TryStatement' ','
+    'block' ':' stmt ','
+    'handler' ':' stmt ','
+    'finalizer' ':' stmt ','
+    'loc' ':' location
+'}'
+{
+    Ast.StmtBlock $ Ast.StmtBlockContent
+    {
+        Ast.stmtBlockContent = [$8, $12, $16],
+        Ast.stmtBlockLocation = $20
+    }
+}
+|
+'{'
+    'type' ':' 'TryStatement' ','
+    'block' ':' stmt ','
+    'handler' ':' 'null' ','
+    'finalizer' ':' stmt ','
+    'loc' ':' location
+'}'
+{
+    Ast.StmtBlock $ Ast.StmtBlockContent
+    {
+        Ast.stmtBlockContent = [$8, $16],
+        Ast.stmtBlockLocation = $20
+    }
+}
 
 stmt_block:
 '{'
     'type' ':' 'BlockStatement' ','
-    'body' ':' '[' commalistof(stmt) ']' ','
+    'body' ':' '[' stmtsInBlock ']' ','
     'loc' ':' location
 '}'
 {
@@ -1221,10 +1782,14 @@ stmt_block:
     }
 }
 
+stmtsInBlock:
+{ [] } |
+commalistof(stmt) { $1 }
+
 stmt_catch:
 '{'
     'type' ':' 'CatchClause' ','
-    'param' ':' param ','
+    'param' ':' ornull(param) ','
     'body' ':' stmt ','
     'loc' ':' location
 '}'
@@ -1247,6 +1812,222 @@ stmt_export:
         Ast.stmtVardecLocation = $12
     }
 }
+|
+'{'
+    'type' ':' 'ExportNamedDeclaration' ','
+    'declaration' ':' stmt ','
+    'specifiers' ':' '[' ']' ','
+    'source' ':' 'null' ','
+    'loc' ':' location
+'}'
+{
+    $8
+}
+
+classField:
+'{'
+    'type' ':' 'PropertyDefinition' ','
+    'static' ':' bool ','
+    'computed' ':' 'false' ','
+    'key' ':' identifier ','
+    'value' ':' ornull(exp) ','
+    'loc' ':' location
+'}'
+{
+    Ast.StmtVardec $ Ast.StmtVardecContent
+    {
+        Ast.stmtVardecName = Token.VarName $16,
+        Ast.stmtVardecNominalType = Just (varme (Token.Named "any" $24)),
+        Ast.stmtVardecInitValue = $20,
+        Ast.stmtVardecLocation = $24
+    }
+}
+
+classMethod:
+'{'
+    'type' ':' 'MethodDefinition' ','
+    'key' ':' identifier ','
+    'computed' ':' 'false' ','
+    'value' ':' exp_function ','
+    'kind' ':' tokenID ','
+    'static' ':' bool ','
+    'loc' ':' location
+'}'
+{
+    $16
+}
+
+classMember:
+classField  { [ $1 ] } |
+classMethod { case $1 of { Ast.ExpLambda c -> [ Ast.StmtFunc $ Ast.StmtFuncContent
+    {
+        Ast.stmtFuncReturnType = Just (varme (Token.Named "any" (Ast.expLambdaLocation c))),
+        Ast.stmtFuncName = Token.FuncName (Token.Named "<method>" (Ast.expLambdaLocation c)),
+        Ast.stmtFuncParams = Ast.expLambdaParams c,
+        Ast.stmtFuncBody = Ast.expLambdaBody c,
+        Ast.stmtFuncAnnotations = [],
+        Ast.stmtFuncLocation = Ast.expLambdaLocation c
+    } ]; _ -> [ Ast.StmtExp $1 ] } }
+
+classBodyMembers:
+{ [] } |
+commalistof(classMember) { $1 }
+
+classBody:
+'{'
+    'type' ':' 'ClassBody' ','
+    'body' ':' '[' classBodyMembers ']' ','
+    'loc' ':' location
+'}'
+{
+    Ast.StmtBlock $ Ast.StmtBlockContent
+    {
+        Ast.stmtBlockContent = concat $9,
+        Ast.stmtBlockLocation = $14
+    }
+}
+
+stmt_class:
+'{'
+    'type' ':' 'ClassDeclaration' ','
+    'id' ':' identifier ','
+    'superClass' ':' ornull(identifier) ','
+    'body' ':' classBody ','
+    'loc' ':' location
+'}'
+{
+    $16
+}
+
+-- `...rest` : the name it binds
+restName:
+'{'
+    'type' ':' 'RestElement' ','
+    'argument' ':' identifier ','
+    'loc' ':' location
+'}'
+{
+    $8
+}
+
+-- direct dhscanner subtree creation: Ast.Param
+paramRest: restName { Actions.paramRest $1 }
+
+-- a possibly empty JSON list of statements
+switchConsequent: '[' ']' { [] } | '[' commalistof(stmt) ']' { $2 }
+
+-- instrumented as dhscanner Ast.StmtBlock
+switchCase:
+'{'
+    'type' ':' 'SwitchCase' ','
+    'test' ':' ornull(exp) ','
+    'consequent' ':' switchConsequent ','
+    'loc' ':' location
+'}'
+{
+    Actions.switchCase $8 $12
+}
+
+switchCases: '[' ']' { [] } | '[' commalistof(switchCase) ']' { $2 }
+
+-- instrumented as dhscanner Ast.StmtBlock
+stmtSwitch:
+'{'
+    'type' ':' 'SwitchStatement' ','
+    'discriminant' ':' exp ','
+    'cases' ':' switchCases ','
+    'loc' ':' location
+'}'
+{
+    Actions.stmtSwitch $16 $8 $12
+}
+
+-- direct dhscanner subtree creation: Ast.StmtBreak
+stmtBreak:
+'{'
+    'type' ':' 'BreakStatement' ','
+    'label' ':' ornull(identifier) ','
+    'loc' ':' location
+'}'
+{
+    Actions.stmtBreak $12
+}
+
+-- instrumented as dhscanner Ast.StmtExp
+stmtContinue:
+'{'
+    'type' ':' 'ContinueStatement' ','
+    'label' ':' ornull(identifier) ','
+    'loc' ':' location
+'}'
+{
+    Actions.stmtContinue $12
+}
+
+-- direct dhscanner subtree creation: Ast.ExpInt
+expFloat:
+'{'
+    'type' ':' 'Literal' ','
+    'value' ':' FLOAT ','
+    'raw' ':' tokenID ','
+    'loc' ':' location
+'}'
+{
+    Actions.expFloat $16 (tokIDValue $8)
+}
+
+-- instrumented as dhscanner Ast.ExpCall
+expRegex:
+'{'
+    'type' ':' 'Literal' ','
+    'value' ':' '{' '}' ','
+    'raw' ':' literalStringValue ','
+    'regex' ':' '{'
+        'pattern' ':' literalStringValue ','
+        'flags' ':' literalStringValue
+    '}' ','
+    'loc' ':' location
+'}'
+{
+    Actions.expRegex $29 (unquote $20)
+}
+
+-- instrumented as dhscanner Ast.ExpCall
+expClass:
+'{'
+    'type' ':' 'ClassExpression' ','
+    'id' ':' ornull(identifier) ','
+    'superClass' ':' ornull(exp) ','
+    'body' ':' classBody ','
+    'loc' ':' location
+'}'
+{
+    Actions.expClass $20 $16
+}
+
+-- instrumented as dhscanner Ast.ExpCall
+expMetaProperty:
+'{'
+    'type' ':' 'MetaProperty' ','
+    'meta' ':' identifier ','
+    'property' ':' identifier ','
+    'loc' ':' location
+'}'
+{
+    Actions.metaProperty $16 $8 $12
+}
+
+-- instrumented as dhscanner Ast.ExpCall
+expTaggedTemplate:
+'{'
+    'type' ':' 'TaggedTemplateExpression' ','
+    'tag' ':' exp ','
+    'quasi' ':' exp_fstring ','
+    'loc' ':' location
+'}'
+{
+    Actions.instrumentationCall "taggedtemplate" $16 [$8, $12]
+}
 
 -- ********
 -- *      *
@@ -1256,6 +2037,10 @@ stmt_export:
 stmt:
 stmt_if     { $1 } |
 stmt_for    { $1 } |
+stmt_while  { $1 } |
+stmt_doWhile { $1 } |
+stmt_forof  { $1 } |
+stmt_forin  { $1 } |
 stmt_exp    { $1 } |
 stmt_try    { $1 } |
 stmt_block  { $1 } |
@@ -1263,8 +2048,13 @@ stmt_catch  { $1 } |
 stmt_assign { $1 } |
 stmt_import { $1 } |
 stmt_export { $1 } |
+stmt_class  { $1 } |
+stmtBreak   { $1 } |
+stmtSwitch  { $1 } |
+stmtContinue { $1 } |
 stmt_decvar { $1 } |
 stmt_return { $1 } |
+stmt_throw  { $1 } |
 dec_function { $1 }
 
 -- **********

@@ -1,0 +1,16 @@
+# Dev image for the grammar coverage loops ( *_agent_loop.py ) only : CI
+# builds `Dockerfile`, whose image keeps dist-newstyle for `cabal list-bin`.
+#
+# dist-newstyle lives in a BuildKit cache mount, so an iteration that edits
+# one grammar recompiles that language's modules ( + Main ) instead of all
+# of them. The binary is copied out of the cache into the image.
+FROM haskell:9.14.1-bookworm
+WORKDIR /parsers
+COPY dhscanner.cabal dhscanner.cabal
+RUN cabal update
+RUN cabal build --only-dependencies
+COPY src src
+RUN --mount=type=cache,target=/parsers/dist-newstyle \
+    cabal build -j --ghc-options='-rtsopts "-with-rtsopts=-N8 -A64m -qg"' && \
+    cp "$(cabal list-bin parser)" /usr/local/bin/parser
+CMD ["/usr/local/bin/parser"]
