@@ -427,6 +427,23 @@ stmtConstructor' loc chunks maybeBody = maybeToList (stmtConstructor loc (concat
             Ast.stmtVardecLocation = Token.location (Token.getParamNameToken (Ast.paramName p))
         }
 
+-- | `@Param() { id, name }: Dto` : each name the pattern binds is a param,
+-- with the parameter's decorators ( nestjs reads the decorated object's
+-- fields, so the bound names are the user inputs )
+bindingPatternParams :: Maybe [Maybe Ast.Exp] -> [Ast.Var] -> [Ast.Param]
+bindingPatternParams mods vars = [ p { Ast.paramAnnotations = decorators mods } | v <- vars, name <- boundName v, p <- parameterChunk1 name Nothing ]
+
+boundName :: Ast.Var -> [Token.Named]
+boundName (Ast.VarSimple (Ast.VarSimpleContent v)) = [ Token.getVarNameToken v ]
+boundName _ = []
+
+-- | an assignment to an expression : `(query as any) = v` assigns the
+-- variable inside ; any other target ( `[a, b] = [b, a]` ) keeps both
+-- sides as `<dhscanner-instrumentation>[assign]( target, value )`
+assignTo :: Location -> Ast.Exp -> Ast.Exp -> Ast.Stmt
+assignTo _ (Ast.ExpVar (Ast.ExpVarContent v)) value = stmtAssign v value
+assignTo loc target value = Ast.StmtExp (instrumentationCall "assign" loc [target, value])
+
 -- | the decorators of a modifiers list ( `public`, `static`, `default` carry none )
 decorators :: Maybe [Maybe Ast.Exp] -> [Ast.Exp]
 decorators = catMaybes . fromMaybe []
@@ -811,11 +828,22 @@ resolvePathAlias (m:rest) imported =
         Just suffix -> (Common.path_mapping_to m) ++ suffix
         Nothing -> resolvePathAlias rest imported
 
--- | the repo file an extensionless module path stands for, if any
---   ( `x` -> `x.ts` , `x.tsx` , `x/index.ts` , `x/index.tsx` )
+-- | the repo file a module path stands for, if any : an extensionless path
+--   ( `x` -> `x.ts` , `x.tsx` , `x/index.ts` , `x/index.tsx` ), or the
+--   path an esm import spells with the emitted extension ( `x.js` -> `x.ts` ,
+--   `x.tsx` ; `x.jsx` -> `x.tsx` ; `x.mjs` -> `x.mts` ; nodenext / node16 )
 knownFilename :: [ String ] -> String -> Maybe String
-knownFilename filenames imported = Data.List.find (`elem` filenames) candidates
-    where candidates = [ imported ++ ext | ext <- [ ".ts", ".tsx", "/index.ts", "/index.tsx" ] ]
+knownFilename filenames imported = Data.List.find (`elem` filenames) (candidates ++ emitted)
+    where
+        candidates = [ imported ++ ext | ext <- [ ".ts", ".tsx", "/index.ts", "/index.tsx" ] ]
+        emitted = [ stem ++ ext | (js, exts) <- emittedExtensions, Just stem <- [ stripSuffix js imported ], ext <- exts ]
+
+-- | the extension tsc emits, and the sources it emits it from
+emittedExtensions :: [ (String, [ String ]) ]
+emittedExtensions = [ (".js", [ ".ts", ".tsx" ]), (".jsx", [ ".tsx" ]), (".mjs", [ ".mts" ]), (".cjs", [ ".cts" ]) ]
+
+stripSuffix :: String -> String -> Maybe String
+stripSuffix suffix s = Data.List.reverse <$> Data.List.stripPrefix (Data.List.reverse suffix) (Data.List.reverse s)
 
 -- | `./x` and `../x` are relative to the importing file's directory :
 --   `a/b/c.ts` importing `../d/e` means `a/d/e` ( repo relative , like filenames )

@@ -33,6 +33,7 @@ import Data.Map ( empty, fromList, fromListWith, toList, Map )
 -- *                     *
 -- ***********************
 %name parse
+%expect 0
 
 -- *************
 -- * tokentype *
@@ -277,6 +278,10 @@ import Data.Map ( empty, fromList, fromListWith, toList, Map )
 'Stmt_Declare' { AlexTokenTag AlexRawToken_Stmt_Declare _ }
 'DeclareItem' { AlexTokenTag AlexRawToken_DeclareItem _ }
 'declares' { AlexTokenTag AlexRawToken_declares _ }
+'Stmt_Const' { AlexTokenTag AlexRawToken_Stmt_Const _ }
+'Expr_Yield' { AlexTokenTag AlexRawToken_Expr_Yield _ }
+'Expr_YieldFrom' { AlexTokenTag AlexRawToken_Expr_YieldFrom _ }
+'VariadicPlaceholder' { AlexTokenTag AlexRawToken_VariadicPlaceholder _ }
 -- last keywords first part
 
 -- ****************************
@@ -339,6 +344,7 @@ ID      { tokIDValue $1 } |
 'var'   { "var"         } |
 'type'  { "type"        } |
 'args'  { "args"        } |
+'unpack' { "unpack"    } |
 'null'  { "null"        } |
 -- native ast field names that are also valid php names ( `$left`, `$alias`, .. )
 'left'  { "left"        } |
@@ -792,6 +798,17 @@ stmt_class_const:
     }
 }
 
+-- instrumented as dhscanner Ast.StmtBlock ( of its `Const` items, like a class const )
+stmtConst:
+'Stmt_Const' loc
+'('
+    'attrGroups' ':' attrGroups
+    'consts' ':' stmts
+')'
+{
+    Ast.StmtBlock $ Ast.StmtBlockContent $9 $2
+}
+
 stmt_dec_const:
 'Const' loc
 '('
@@ -855,6 +872,7 @@ stmt_namespace { $1 } |
 stmt_declare  { $1 } |
 stmt_cont      { $1 } |
 stmt_dec_const { $1 } |
+stmtConst      { $1 } |
 stmt_class_const { $1 } |
 stmt_break     { $1 } |
 stmt_static    { $1 } |
@@ -973,15 +991,16 @@ property_item:
     }
 }
 
--- | whether any modifier is set ( `flags: 0` is none )
+-- | the modifiers bitmask ( `flags: 0` is none, `PRIVATE | STATIC (12)` ) :
+--   the native ast prints it after the last modifier name
 flag:
-ID             { True } |
-INT            { tokIntValue $1 /= 0 } |
-ID '(' INT ')' { True }
+ID             { 0 } |
+INT            { tokIntValue $1 } |
+ID '(' INT ')' { tokIntValue $3 }
 
 flags:
 flag { $1 } |
-flag '|' flags { True }
+flag '|' flags { max $1 $3 }
 
 stmt_data_member:
 'Stmt_Property' loc
@@ -993,7 +1012,7 @@ stmt_data_member:
     optional(hooks)
 ')'
 {
-    Ast.StmtBlock $ Ast.StmtBlockContent $15 $2
+    dataMemberBlock $2 $6 $9 $12 $15
 }
 
 type:
@@ -1032,7 +1051,7 @@ param:
 ')'
 {
     -- a param with a modifier ( `public Post $post` ) is promoted
-    ( $9, Ast.Param
+    ( $9 /= 0, Ast.Param
     {
         Ast.paramName = Token.ParamName $ Token.Named $26 $22,
         Ast.paramNominalType = Just (varme (paramType $12 $22)),
@@ -1067,7 +1086,7 @@ stmt_method:
         Ast.stmtMethodName = Token.MethodName $15,
         Ast.stmtMethodParams = Data.List.map snd $18,
         Ast.stmtMethodBody = promoted $18 ++ (case $24 of { Nothing -> []; Just _stmts -> _stmts }),
-        Ast.stmtMethodAnnotations = $6,
+        Ast.stmtMethodAnnotations = $6 ++ methodVisibility $15 $9,
         Ast.stmtMethodLocation = $2,
         Ast.hostingClassName = Token.ClassName (Token.Named "not_a_real_class_name" $2),
         Ast.hostingClassSupers = [],
@@ -2030,6 +2049,27 @@ exp_clone:
     $6
 }
 
+-- instrumented as dhscanner Ast.ExpCall ( key, value : what the generator yields )
+expYield:
+'Expr_Yield' loc
+'('
+    'key' ':' ornull(exp)
+    'value' ':' ornull(exp)
+')'
+{
+    JavaParserActions.instrumentationCall "yield" $2 (catMaybes [$6, $9])
+}
+
+-- instrumented as dhscanner Ast.ExpCall
+expYieldFrom:
+'Expr_YieldFrom' loc
+'('
+    'expr' ':' exp
+')'
+{
+    JavaParserActions.instrumentationCall "yield_from" $2 [$6]
+}
+
 exp_eval:
 'Expr_Eval' loc
 '('
@@ -2054,6 +2094,8 @@ exp_eval:
 -- *     *
 -- *******
 exp:
+expYield    { $1 } |
+expYieldFrom { $1 } |
 exp_int     { $1 } |
 exp_float   { $1 } |
 exp_match   { $1 } |
@@ -2423,7 +2465,10 @@ exp_static_method_call:
 -- ********
 args:
 'array' '('                      ')' { [] } |
-'array' '(' listof(numbered_arg) ')' { $3 }
+'array' '(' listof(numbered_arg) ')' { $3 } |
+-- `f(...)` ( first class callable syntax ) : kept as the call `f()`, so
+-- the callable it names stays a call edge
+'array' '(' INT ':' 'VariadicPlaceholder' loc '(' ')' ')' { [] }
 
 -- ****************
 -- *              *
@@ -2455,30 +2500,23 @@ arg:
     $9
 }
 
-stmt_for_loop:
-exp { $1 } |
-exps { head $1 } 
 
 -- ************
 -- *          *
 -- * stmt_for *
 -- *          *
 -- ************
+-- direct dhscanner subtree creation: Ast.StmtWhile ( after the init, in an Ast.StmtBlock )
 stmt_for:
 'Stmt_For' loc
 '('
-    'init' ':' stmts
-    'cond' ':' exps
-    'loop' ':' stmt_for_loop
+    'init' ':' possibly_empty_arrayof(numbered_exp)
+    'cond' ':' possibly_empty_arrayof(numbered_exp)
+    'loop' ':' possibly_empty_arrayof(numbered_exp)
     'stmts' ':' stmts
 ')'
 {
-    Ast.StmtWhile $ Ast.StmtWhileContent
-    {
-        Ast.stmtWhileCond = $12,
-        Ast.stmtWhileBody = $15,
-        Ast.stmtWhileLocation = $2
-    }
+    forLoop $2 $6 $9 $12 $15
 }
 
 -- ****************
@@ -2572,6 +2610,15 @@ arr_fst _ = Nothing
 
 arr_helper :: Ast.Exp -> Ast.Exp -> Maybe Ast.Exp
 arr_helper e1 e2 = case (arr_fst e1) of { Just (obj,loc) -> arr_helper' loc obj e2; _ -> Nothing }
+
+-- | `for ( init ; cond ; loop ) body` : the init, then a while on the
+--   last cond ( php checks them all, the last one decides ; none = forever )
+--   whose body ends with the loop expressions
+forLoop :: Location -> [ Ast.Exp ] -> [ Ast.Exp ] -> [ Ast.Exp ] -> [ Ast.Stmt ] -> Ast.Stmt
+forLoop loc inits conds loops body = Ast.StmtBlock $ Ast.StmtBlockContent (Data.List.map Ast.StmtExp inits ++ [ while ]) loc
+    where
+        while = Ast.StmtWhile $ Ast.StmtWhileContent cond (body ++ Data.List.map Ast.StmtExp loops) loc
+        cond = case Data.List.reverse conds of { (c:_) -> c; [] -> JavaParserActions.expNull loc }
 
 -- | `'k' => v` keeps its constant key as a keyword arg of `<dhscanner-instrumentation>[arrayify]`
 -- ( kb_keyword_arg_for_call ), as the C# `dictify` members ; any other key
@@ -2814,11 +2861,48 @@ dataMembers :: [ Ast.Stmt ] -> Ast.DataMembers
 dataMembers stmts = Ast.DataMembers $ Data.Map.fromList [ (Ast.dataMemberName m, m) | m <- Data.List.concatMap dataMembers' stmts ]
 
 dataMembers' :: Ast.Stmt -> [ Ast.DataMember ]
-dataMembers' (Ast.StmtBlock (Ast.StmtBlockContent stmts _)) = [ dataMember v | Ast.StmtVardec v <- stmts ]
+dataMembers' (Ast.StmtBlock (Ast.StmtBlockContent stmts _)) = [ dataMember [ a | Ast.StmtExp a <- stmts ] v | Ast.StmtVardec v <- stmts ]
 dataMembers' _ = []
 
-dataMember :: Ast.StmtVardecContent -> Ast.DataMember
-dataMember v = Ast.DataMember (Token.MemberName (Token.getVarNameToken (Ast.stmtVardecName v))) (Ast.stmtVardecNominalType v) (Ast.stmtVardecInitValue v) []
+dataMember :: [ Ast.Exp ] -> Ast.StmtVardecContent -> Ast.DataMember
+dataMember annotations v = Ast.DataMember (Token.MemberName (Token.getVarNameToken (Ast.stmtVardecName v))) (Ast.stmtVardecNominalType v) (Ast.stmtVardecInitValue v) annotations
+
+-- | the modifiers bitmask's visibility ( nikic Modifiers : PUBLIC 1,
+--   PROTECTED 2, PRIVATE 4 ; none is public )
+visibility :: Int -> String
+visibility flags
+    | flags `mod` 8 >= 4 = "private"
+    | flags `mod` 4 >= 2 = "protected"
+    | otherwise = "public"
+
+-- | a non public method is marked by `<dhscanner-instrumentation>[private]`
+--   ( or `[protected]` ) among its annotations, located at its name
+--   ( kb_callable_has_annotation ) : a framework that calls every public
+--   method of a class ( livewire ) tells them apart
+methodVisibility :: Token.Named -> Int -> [ Ast.Exp ]
+methodVisibility name flags = case visibility flags of
+    "public" -> []
+    v -> [ JavaParserActions.instrumentationCall v (Token.location name) [] ]
+
+-- | `#[A] public ?string $x, $y = 1;` : one vardec per item, typed by the
+--   declaration, then the annotations every item gets ( 'dataMembers'' ) :
+--   its attributes, and its visibility marker
+--   `<dhscanner-instrumentation>[public]( "string" )` located at the
+--   declaration, the declared type as a constant string arg ( none when
+--   untyped ). codegen writes a member's annotations to it.
+dataMemberBlock :: Location -> [ Ast.Exp ] -> Int -> Token.Named -> [ Ast.Stmt ] -> Ast.Stmt
+dataMemberBlock loc attributes flags declared items = Ast.StmtBlock $ Ast.StmtBlockContent (Data.List.map (typedItem declared) items ++ Data.List.map Ast.StmtExp (attributes ++ [ marker ])) loc
+    where
+        marker = JavaParserActions.instrumentationCall (visibility flags) loc (declaredType declared)
+
+declaredType :: Token.Named -> [ Ast.Exp ]
+declaredType (Token.Named "null" _) = []
+declaredType t = [ Ast.ExpStr (Ast.ExpStrContent (Token.ConstStr (Token.content t) (Token.location t))) ]
+
+typedItem :: Token.Named -> Ast.Stmt -> Ast.Stmt
+typedItem (Token.Named "null" _) item = item
+typedItem t (Ast.StmtVardec v) = Ast.StmtVardec v { Ast.stmtVardecNominalType = Just (varme t) }
+typedItem _ item = item
 
 -- | `use T1, T2;` in a class body ( stmt_traituse ) : the traits count as
 --   supers, so a method a trait brings is looked up like an inherited one

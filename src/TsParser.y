@@ -708,12 +708,26 @@ stmtFor:
     optional(semicolonToken)
     exp
     optional(semicolonToken)
-    exp
+    expOrAssign
     closeParenToken
     stmtOrBlock
 ')'
 {
     Actions.stmtWhile $2 $18 $22
+}
+|
+-- `for ( ;; )` : the front fills the empty condition and update with `true`
+'ForStatement' loc
+'('
+    forKeyword
+    openParenToken
+    exp
+    exp
+    closeParenToken
+    stmtOrBlock
+')'
+{
+    Actions.stmtWhile $2 $6 $9
 }
 
 -- direct dhscanner subtree creation: Ast.StmtWhile
@@ -871,7 +885,25 @@ stmtProperty:
 
 stmtMethod:
 stmtMethod_1 { $1 } |
-stmtMethod_3 { $1 }
+stmtMethod_3 { $1 } |
+stmtMethod_4 { $1 }
+
+-- a generator method `*walk() { .. yield x .. }`
+stmtMethod_4:
+'MethodDeclaration' loc
+'('
+    optional(modifiers)
+    asteriskToken
+    identifier
+    openParenToken
+    parameters
+    closeParenToken
+    optional(type_hint)
+    optional(block)
+')'
+{
+    Actions.stmtMethod' $4 $2 $6 $8 $10 $11
+}
 
 -- a getter / setter is a method of that name
 accessorOpen: 'GetAccessor' loc { $2 } | 'SetAccessor' loc { $2 }
@@ -971,6 +1003,10 @@ identifier:
         Token.location = $2
     }
 }
+|
+-- names that are also native node kinds ( `ColorPrimaries.Unknown`, `tags.SourceFile` )
+'Identifier' loc '(' 'Unknown' ')' { Token.Named "Unknown" $2 } |
+'Identifier' loc '(' 'SourceFile' ')' { Token.Named "SourceFile" $2 }
 
 parameters:
 possibly_empty_commalistof(parameterChunk) { concat $1 }
@@ -983,7 +1019,9 @@ parameterChunk4 { $1 } |
 parameterChunk5 { $1 } |
 parameterChunk6 { $1 } |
 parameterChunk7 { $1 } |
-parameterChunk8 { $1 }
+parameterChunk8 { $1 } |
+parameterChunk9 { $1 } |
+parameterChunk10 { $1 }
 
 parameterChunk1:
 'Parameter' loc
@@ -1069,6 +1107,32 @@ parameterChunk7:
 ')'
 {
     []
+}
+
+-- `...[queueName, job]: T` : the rest pattern's names are params
+parameterChunk10:
+'Parameter' loc
+'('
+    dotDotDotToken
+    arrayBindingPattern
+    optional(type_hint)
+')'
+{
+    Actions.bindingPatternParams Nothing $5
+}
+
+-- `@Param() { id }: UUIDParamDto` : the decorated pattern's names are params
+parameterChunk9:
+'Parameter' loc
+'('
+    modifiers
+    objectBindingPattern
+    colonToken
+    choice(typeReference, anyKeyword)
+    optional(default_value)
+')'
+{
+    Actions.bindingPatternParams (Just $4) $5
 }
 
 parameterChunk8:
@@ -1821,6 +1885,27 @@ stmtDecvar:
 {
     Actions.stmtDecvarList $2 $4
 }
+|
+-- `using x = ..` : a declaration, disposed at the end of the block
+'VariableDeclarationList' loc
+'('
+    'UsingKeyword' loc '(' ')'
+    commalistof(variableDeclarationUnit)
+')'
+{
+    Actions.stmtDecvarList $2 $8
+}
+|
+-- `await using x = ..`
+'VariableDeclarationList' loc
+'('
+    'AwaitKeyword' loc '(' ')'
+    'UsingKeyword' loc '(' ')'
+    commalistof(variableDeclarationUnit)
+')'
+{
+    Actions.stmtDecvarList $2 $12
+}
 
 -- `extends A` and `implements I, J` both name supers
 extends:
@@ -1883,7 +1968,12 @@ enumMember:
 
 enumInitializer:
 firstAssignment stringLiteral { Nothing } |
-firstAssignment 'NumericLiteral' loc '(' INT ')' { Nothing }
+firstAssignment 'NumericLiteral' loc '(' INT ')' { Nothing } |
+-- `RED = 31` , `Asc = AssetOrder.Asc`
+firstAssignment exp_int { Nothing } |
+firstAssignment varField { Nothing } |
+firstAssignment exp_template_token { Nothing } |
+firstAssignment exp_unop { Nothing }
 
 -- ***************
 -- *             *
@@ -2194,6 +2284,17 @@ stmtAssign:
 ')'
 {
     Actions.stmtAssign $4 $6
+}
+|
+-- `[a, b] = [b, a]` , `(query as any) = ..`
+'BinaryExpression' loc
+'('
+    choice(exp_array, exp_paren)
+    firstAssignment
+    exp
+')'
+{
+    Actions.assignTo $2 (either id id $4) $6
 }
 
 varField:
@@ -2654,6 +2755,28 @@ identifier { Nothing } |
 -- * exp await *
 -- *           *
 -- *************
+-- instrumented as dhscanner Ast.ExpCall ( the yielded value is its arg )
+expYield:
+'YieldExpression' loc
+'('
+    'LastFutureReservedWord' loc '(' ')'
+    optional(exp)
+')'
+{
+    Actions.instrumentationCall "yield" $2 (maybeToList $8)
+}
+|
+-- `yield* gen()`
+'YieldExpression' loc
+'('
+    'LastFutureReservedWord' loc '(' ')'
+    'AsteriskToken' loc '(' ')'
+    exp
+')'
+{
+    Actions.instrumentationCall "yield" $2 [$12]
+}
+
 exp_await:
 'AwaitExpression' loc
 '('
@@ -2691,9 +2814,8 @@ property_2 { $1 }
 -- fire on real-world `Response.json({ status: 401, headers })` sites
 -- without needing to loosen the key-side gate.
 --
--- Numeric keys ( `{ 42: "answer" }` ) are intentionally NOT handled here
--- yet -- they are rare in TS ; leaf-add a `FirstLiteralToken` branch
--- when a real-world case demands it.
+-- Numeric keys ( `{ 90: 'rotate90' }` ) are their decimal text, like
+-- the key javascript converts them to ( `{ '90': .. }` ).
 --
 -- Computed keys ( `{ [expr]: value }` ) are handled separately by
 -- `property_2` via `ComputedPropertyName` and stay on the general `exp`
@@ -2703,6 +2825,11 @@ property_key:
 stringLiteral
 {
     Ast.ExpStr $ Ast.ExpStrContent $1
+}
+|
+'FirstLiteralToken' loc '(' INT ')'
+{
+    Actions.constStrExp $2 (show (tokIntValue $4))
 }
 |
 'Identifier' loc
@@ -2716,6 +2843,10 @@ stringLiteral
         Token.constStrLocation = $2
     }
 }
+|
+-- keys that are also native node kinds ( `{ SourceFile: .. }` )
+'Identifier' loc '(' 'Unknown' ')' { Actions.constStrExp $2 "Unknown" } |
+'Identifier' loc '(' 'SourceFile' ')' { Actions.constStrExp $2 "SourceFile" }
 
 property_1:
 'PropertyAssignment' loc
@@ -2839,7 +2970,7 @@ exp_spread_element:
 expTaggedTemplate:
 'TaggedTemplateExpression' loc
 '('
-    varField
+    templateTag
     'FirstTemplateToken' loc '(' STR ')'
 ')'
 {
@@ -2848,7 +2979,7 @@ expTaggedTemplate:
 |
 'TaggedTemplateExpression' loc
 '('
-    varField
+    templateTag
     fstring
 ')'
 {
@@ -2857,7 +2988,7 @@ expTaggedTemplate:
 |
 'TaggedTemplateExpression' loc
 '('
-    varField
+    templateTag
     generics
     'FirstTemplateToken' loc '(' STR ')'
 ')'
@@ -2867,13 +2998,18 @@ expTaggedTemplate:
 |
 'TaggedTemplateExpression' loc
 '('
-    varField
+    templateTag
     generics
     fstring
 ')'
 {
     Actions.expTaggedTemplate $2 $4 [$6]
 }
+
+-- the tag of a tagged template : `this.db.sql` or a bare `sql`
+templateTag:
+varField   { $1 } |
+var_simple { $1 }
 
 exp:
 exp_str        { $1 } |
@@ -2888,6 +3024,7 @@ expNull        { $1 } |
 fstring        { $1 } |
 expCall        { $1 } |
 expTaggedTemplate { $1 } |
+expYield       { $1 } |
 exp_meta       { $1 } |
 exp_array      { $1 } |
 expTernary     { $1 } |

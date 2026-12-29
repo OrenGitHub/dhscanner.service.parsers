@@ -1,77 +1,58 @@
-"""Agent loop: improve PhpParser.y grammar coverage.
+"""Agent loop: improve PhpParser.y / PhpLexer.x grammar coverage.
 
-Mirror of `agent_loop.py` (which targets TypeScript) adapted for PHP. The
-two loops share the same dev container stack (`compose.yaml` in this
-directory) and the same `parsers` service, but each language has its own
-front service, its own corpus, its own native-AST shape, and its own
-cached baseline / iteration log under `.dev/`.
+The runner-chain sibling of js_agent_loop.py ( same gate, same compose
+override, same picker ) for PHP :
 
-For one iteration this script:
+                        js_agent_loop.py          php_agent_loop.py (this file)
+  front service         frontjs :5009             frontphp :5010 ( container :5000 )
+  front endpoint        /to/esprima/js/ast        /to/php/ast
+  parsers endpoint      /from/js/to/dhscanner     /from/php/to/dhscanner
+  native AST shape      ESTree JSON, one line     nikic/PhpParser NodeDumper text,
+                                                  MULTI-LINE, indented, every node
+                                                  `Kind[l:c - l:c](` .. `)`
+  editable files        JsParser.y +              src/PhpParser.y +
+                        JsParserActions.hs +      src/PhpLexer.x
+                        JsLexer.x
+  default corpus        $JS_CORPUS_DIR            $PHP_CORPUS_DIR ( or --corpus )
+  cached baseline       .dev/js-baseline.json     .dev/php-baseline.json
+  iterations log        .dev/js-iterations/       .dev/php-iterations/
+  snapshot              .dev/js-snapshot/         .dev/php-snapshot/
 
-  1. Builds (or loads cached) baseline of {file -> parse outcome} over the
-     PHP corpus at --corpus (default: C:\\Users\\tuna_\\GitHub\\zabbix).
-  2. Picks a failing file. Reads its native AST plus the parser's exact
-     (line, column) failure location.
-  3. Asks OpenAI (gpt-5 by default, structured-output JSON) for a minimal
-     patch to PhpParser.y that should make the parser advance past that
-     (line, column) location.
-  4. Snapshots the editable files, applies the patch, then
-     `docker compose stop parsers`, `docker compose build parsers`,
-     `docker compose up -d parsers`, polls /healthcheck, re-parses the
-     entire corpus.
-  5. Strict-progress gate (per AGENTS.md):
-       - every previously-passing file still passes;
-       - every previously-failing file now passes OR fails at a
-         (line, col) >= its previous (line, col) under lexicographic
-         ordering. (Native ASTs for PHP are multi-line NodeDumper output,
-         so unlike TS we cannot compare on column alone.)
-       - at least one file strictly progresses (was failing and now
-         passes, OR was failing and now fails at strictly greater
-         (line, col)).
-     On gate pass the edit stays applied and the new state becomes the
-     baseline. On any failure (parse error, build error, container not
-     healthy, gate violation) the editable files are restored from the
-     snapshot and the iteration aborts non-zero.
+Each run :
 
-Differences vs. agent_loop.py (TypeScript):
+  1. Builds ( or loads the cached ) baseline : every production `*.php`
+     file at --corpus ( vendor / node_modules / tests, `*.blade.php`,
+     `*Test.php` excluded ) through frontphp -> parsers.
+  2. Picks a failing file ( --pick ; `top-node` = the biggest bucket of
+     the NodeDumper node path at the failure position ).
+  3. Asks OpenAI for a minimal patch to PhpParser.y / PhpLexer.x.
+  4. Applies it, rebuilds parsers ( Dockerfile.dev, cached ), re-parses
+     the corpus and runs the strict-progress gate ( every passing file
+     still passes, every failing file fails at a ( line, col ) >= before,
+     one file strictly progresses ).
 
-  - Editable files are just `src/PhpParser.y`. The PHP grammar still
-    keeps action code inline; an actions module split (analogous to
-    `TsParserActions.hs`) hasn't started yet, so we don't expose one.
-  - Frontend service is `frontphp` (host port 4002 -> container 5000),
-    endpoint `/to/php/ast`. Parser endpoint is `/from/php/to/dhscanner/ast`.
-  - Native ASTs are multi-line (NodeDumper output of nikic/PhpParser),
-    not single-line. The failure location and the strict-progress gate
-    therefore compare `(line, col)` lexicographically, not just column.
-  - `mk_parsers.py` is NOT invoked: the TS keyword-block regeneration
-    doesn't apply to PhpParser.y (no `-- reserved keywords start/end`
-    markers there yet).
-  - Baseline / iterations / snapshot live under `.dev/php-*` so they
-    don't collide with the TS loop's state.
+The older stand-alone-stack loop is php_agent_loop_standalone.py ( unused ).
 
-Configuration:
-  Environment:
-    OPENAI_API_KEY    required; loaded from os.environ or .env in this dir.
-    OPENAI_MODEL      optional; defaults to "gpt-5".
-    FRONTPHP_URL      optional; defaults to http://localhost:4002.
-    PARSERS_URL       optional; defaults to http://localhost:4001.
+Usage ( from the runner root, the parsers-dev compose override up ) :
 
-Usage (PowerShell):
-  cd dhscanner.1.parsers
-  $env:OPENAI_API_KEY = 'sk-...'
-  docker compose up -d --build              # one-time
-  python php_agent_loop.py
+  $env:PHP_CORPUS_DIR = 'C:/path/to/repo'
+  python dhscanner.core/dhscanner.service.parsers/php_agent_loop.py --baseline-only
+  python dhscanner.core/dhscanner.service.parsers/php_agent_loop.py
 """
 
 from __future__ import annotations
 
 import argparse
+import collections
+import concurrent.futures
 import hashlib
 import json
 import os
 import random
+import re
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -86,25 +67,41 @@ DEV_DIR = HERE / ".dev"
 BASELINE_PATH = DEV_DIR / "php-baseline.json"
 ITERATIONS_DIR = DEV_DIR / "php-iterations"
 SNAPSHOT_DIR = DEV_DIR / "php-snapshot"
+ATTEMPTS_PATH = DEV_DIR / "php-attempts.json"
 
-DEFAULT_CORPUS_DIR = Path(r"C:\Users\tuna_\GitHub\zabbix")
-DEFAULT_MODEL = "gpt-5"
-DEFAULT_CONTEXT_RADIUS = 500
+# a file picked this many times without an accepted iteration is skipped
+# until the next accepted iteration ( a new grammar resets every count ) :
+# one stuck file can't eat an unattended batch.
+MAX_ATTEMPTS_PER_FILE = 2
+
+# HERE is `<runner>/dhscanner.core/dhscanner.service.parsers`.
+DEFAULT_RUNNER_ROOT = HERE.parents[1]
+
+# the PHP repo to grow the grammar on : $PHP_CORPUS_DIR or --corpus
+DEFAULT_CORPUS_DIR = Path(os.environ["PHP_CORPUS_DIR"]) if os.environ.get("PHP_CORPUS_DIR") else None
+DEFAULT_MODEL = "gpt-5.4"
+DEFAULT_CONTEXT_RADIUS = 1500
 HEALTHCHECK_TIMEOUT_S = 180
+# frontphp and parsers ( warp ) both serve concurrently
+BASELINE_WORKERS = 8
 
 PARSERS_SERVICE = "parsers"
 
-EDITABLE_RELPATHS: tuple[str, ...] = (
-    "src/PhpParser.y",
+RUNNER_COMPOSE_FILES: tuple[str, ...] = (
+    "compose/compose.base.yaml",
+    "compose/compose.app.yaml",
+    "compose/compose.fronts.yaml",
+    "compose/compose.prebuilt.yaml",
+    "compose/compose.workers.yaml",
+    "compose/compose.parsers-dev.yaml",
 )
 
-# Files that participate in the grammar hash (cache invalidation key for the
-# baseline). Both the grammar and the lexer are included because either can
-# change what the built parser accepts.
-GRAMMAR_HASH_RELPATHS: tuple[str, ...] = (
+EDITABLE_RELPATHS: tuple[str, ...] = (
     "src/PhpParser.y",
     "src/PhpLexer.x",
 )
+
+GRAMMAR_HASH_RELPATHS: tuple[str, ...] = EDITABLE_RELPATHS
 
 GRAMMAR_PATCH_SCHEMA: dict[str, Any] = {
     "name": "GrammarPatch",
@@ -141,15 +138,6 @@ GRAMMAR_PATCH_SCHEMA: dict[str, Any] = {
 # --------------------------------------------------------------------------- #
 
 
-# Canonical ordering for status buckets in human-readable summaries.
-# `ok` and `fail` are the grammar-meaningful outcomes (the loop's job is to
-# move files from `fail` -> `ok`); everything after them is a pre-grammar
-# pipeline error that the loop cannot improve by editing PhpParser.y --
-# the user has to fix the front / network first.
-STATUS_ORDER: tuple[str, ...] = ("ok", "fail", "frontphp_fail", "transport_fail")
-NON_GRAMMAR_STATUSES: frozenset[str] = frozenset(STATUS_ORDER) - {"ok", "fail"}
-
-
 @dataclass
 class ParseResult:
     status: str          # "ok" | "fail" | "frontphp_fail" | "transport_fail"
@@ -157,21 +145,15 @@ class ParseResult:
     line_start: int | None
     native_ast_len: int | None
     detail: str | None   # short human-readable detail for fails
+    node: str | None = None  # native node name at the failure offset
 
     def to_baseline(self) -> dict[str, Any]:
-        # `detail` is persisted only for the non-grammar statuses
-        # (`frontphp_fail`, `transport_fail`); for `ok` it is always None,
-        # and for grammar-level `fail` the (line, col) pair is the
-        # actionable signal -- the `detail` from `parsers` is empty there
-        # by construction (see `parsers_translate`).
-        entry: dict[str, Any] = {
+        return {
             "status": self.status,
             "col_start": self.col_start,
             "line_start": self.line_start,
+            "node": self.node,
         }
-        if self.status in NON_GRAMMAR_STATUSES and self.detail:
-            entry["detail"] = self.detail
-        return entry
 
 
 # --------------------------------------------------------------------------- #
@@ -179,41 +161,42 @@ class ParseResult:
 # --------------------------------------------------------------------------- #
 
 
+# Path components we never descend into : dependencies, build outputs,
+# tests ( adversarial constructs skew the picker, as in the other loops ).
+EXCLUDED_PATH_COMPONENTS: frozenset[str] = frozenset({
+    "vendor",
+    "node_modules",
+    ".git",
+    "storage",
+    "test",
+    "tests",
+    "Tests",
+    "fixtures",
+})
+
+
+def is_excluded_basename(name: str) -> bool:
+    # blade templates are not PHP ; `*Test.php` are PHPUnit / pest tests
+    return (
+        name.endswith(".blade.php")
+        or name.endswith("Test.php")
+        or ".test." in name
+    )
+
+
 def discover_corpus(corpus_dir: Path) -> list[Path]:
-    """Return *.php files under corpus_dir, excluding vendor directories
-    and PHPUnit-style test files.
-
-    Exclusions:
-      * any file under a `vendor/` directory (third-party code).
-      * any file under a `node_modules/` directory (defensive: some PHP
-        projects vendor JS in-tree).
-      * files whose basename ends in `Test.php` or contains `.test.`
-        (PHPUnit / pest-style tests; analogous to the `.test.` filter
-        the TS loop applies).
-
-    NOTE: `*.blade.php` files (Laravel templates) are intentionally
-    skipped even though `rglob('*.php')` would include them, because the
-    frontphp service no longer ships the blade preprocessing endpoint
-    (`/to/php/code`) -- handing a blade template to `/to/php/ast`
-    directly would just produce the `"ERROR"` sentinel since blade
-    isn't valid PHP. Filtering them here keeps the `frontphp_fail`
-    bucket meaningful instead of polluting it with template files."""
+    """Return production PHP files under corpus_dir."""
     if not corpus_dir.is_dir():
         raise SystemExit(f"corpus directory not found: {corpus_dir}")
 
     out: list[Path] = []
     for p in corpus_dir.rglob("*.php"):
-        parts = set(p.parts)
-        if "vendor" in parts:
+        if not p.is_file():
             continue
-        if "node_modules" in parts:
+        rel_parts = p.relative_to(corpus_dir).parts
+        if set(rel_parts) & EXCLUDED_PATH_COMPONENTS:
             continue
-        name = p.name
-        if name.endswith(".blade.php"):
-            continue
-        if name.endswith("Test.php"):
-            continue
-        if ".test." in name:
+        if is_excluded_basename(p.name):
             continue
         out.append(p)
     out.sort()
@@ -233,12 +216,9 @@ def frontphp_native_ast(
 ) -> tuple[str | None, str | None]:
     """POST source file to frontphp; return (native_ast, error_detail).
 
-    The PHP front returns the literal string "ERROR" (no JSON envelope)
-    when nikic/PhpParser fails to parse the source, and returns the
-    NodeDumper output on success. We treat the "ERROR" sentinel as a
-    frontphp failure so it shows up as `frontphp_fail` in the baseline
-    instead of being mistaken for a successful empty AST.
-    """
+    frontphp ( dhscanner.core/dhscanner.service.fronts/php ) answers with
+    nikic/PhpParser's NodeDumper text, or the bare string `ERROR` when
+    nikic rejects the source."""
     try:
         with file_path.open("rb") as fl:
             files = {"source": (file_path.name, fl, "text/plain")}
@@ -252,11 +232,9 @@ def frontphp_native_ast(
 
     if resp.status_code != 200:
         return None, f"frontphp http {resp.status_code}: {resp.text[:200]}"
-
-    text = resp.text
-    if text.strip() == "ERROR":
-        return None, "frontphp returned ERROR (nikic/PhpParser failed to parse the source)"
-    return text, None
+    if resp.text.strip() == "ERROR":
+        return None, "frontphp: nikic/PhpParser parse error"
+    return resp.text, None
 
 
 def parsers_translate(
@@ -307,20 +285,16 @@ def parsers_translate(
 
     if isinstance(data, dict) and data.get("status") == "FAILED":
         loc = data.get("location") or {}
+        col = loc.get("colStart")
         return ParseResult(
             status="fail",
-            col_start=loc.get("colStart"),
+            col_start=col,
             line_start=loc.get("lineStart"),
             native_ast_len=len(native_ast),
             detail=None,
+            node=node_at(native_ast, loc.get("lineStart"), col),
         )
-    return ParseResult(
-        status="ok",
-        col_start=None,
-        line_start=None,
-        native_ast_len=len(native_ast),
-        detail=None,
-    )
+    return ParseResult("ok", None, None, len(native_ast), None)
 
 
 def parse_file(
@@ -339,12 +313,16 @@ def parse_file(
     return res, native
 
 
-def wait_for_healthy(url: str, timeout: float = HEALTHCHECK_TIMEOUT_S) -> None:
+def wait_for_healthy(
+    url: str,
+    timeout: float = HEALTHCHECK_TIMEOUT_S,
+    headers: dict[str, str] | None = None,
+) -> None:
     deadline = time.monotonic() + timeout
     last_err: str | None = None
     while time.monotonic() < deadline:
         try:
-            resp = requests.get(f"{url}/healthcheck", timeout=5)
+            resp = requests.get(f"{url}/healthcheck", timeout=5, headers=headers)
             if resp.status_code == 200:
                 return
             last_err = f"http {resp.status_code}: {resp.text[:120]}"
@@ -354,16 +332,75 @@ def wait_for_healthy(url: str, timeout: float = HEALTHCHECK_TIMEOUT_S) -> None:
     raise SystemExit(f"timeout waiting for {url}/healthcheck: {last_err}")
 
 
-def wait_for_frontphp_alive(url: str, timeout: float = HEALTHCHECK_TIMEOUT_S) -> None:
-    """frontphp now exposes a real `GET /healthcheck` that returns
-    `200 {"healthy": true}` (defined in `dhscanner.0.fronts/php/index.php`,
-    same shape as the parsers service's healthcheck). Delegate to the
-    shared `wait_for_healthy` helper so we get a real liveness signal
-    rather than the previous "any <500 response means alive" workaround
-    that the Laravel-based front forced on us. The connection-refusal
-    phase during container boot is still tolerated -- that's handled
-    inside `wait_for_healthy` by retrying on `requests.RequestException`."""
-    wait_for_healthy(url, timeout=timeout)
+# --------------------------------------------------------------------------- #
+# Native AST helpers                                                          #
+# --------------------------------------------------------------------------- #
+
+
+def offset_of(native: str, line: int | None, col: int | None) -> int | None:
+    """0-indexed offset of the 1-indexed ( line, col ) alex position."""
+    if not native or not isinstance(col, int) or col < 1:
+        return None
+    line = line if isinstance(line, int) and line >= 1 else 1
+    off = 0
+    for _ in range(line - 1):
+        nl = native.find("\n", off)
+        if nl < 0:
+            break
+        off = nl + 1
+    return min(off + col - 1, len(native))
+
+
+# `    0: Stmt_Class[2:1 - 2:94](` / `    expr: Expr_Assign[3:5 - 3:9](`
+_NODE_LINE = re.compile(r"^( *)(?:[A-Za-z_0-9]+: )?([A-Z][A-Za-z_0-9]*)(?:\[[^\]]*\])?\($")
+
+# structural wrappers that say nothing about the construct
+_TRANSPARENT_KINDS: frozenset[str] = frozenset({
+    "Stmt_Expression", "array",
+})
+
+
+def node_at(native: str, line: int | None, col: int | None) -> str | None:
+    """The NodeDumper construct the failure position falls in : the last
+    two enclosing `Kind[..](` nodes ( structural wrappers skipped ), eg
+    `Stmt_ClassMethod/Param`. NodeDumper indents 4 spaces per level, so a
+    node encloses every following line indented deeper than it."""
+    if not native or not isinstance(line, int) or line < 1:
+        return None
+    stack: list[tuple[int, str]] = []
+    for text in native.split("\n")[: line]:
+        stripped = text.rstrip("\r")
+        indent = len(stripped) - len(stripped.lstrip(" "))
+        while stack and stack[-1][0] >= indent:
+            stack.pop()
+        m = _NODE_LINE.match(stripped)
+        if m:
+            stack.append((indent, m.group(2)))
+    path = [k for _, k in stack if k not in _TRANSPARENT_KINDS]
+    return "/".join(path[-2:]) or None
+
+
+def node_histogram(files_map: dict[str, dict[str, Any]]) -> list[tuple[str, int]]:
+    counts: collections.Counter[str] = collections.Counter(
+        info.get("node") or "?"
+        for info in files_map.values()
+        if info.get("status") == "fail"
+    )
+    return counts.most_common()
+
+
+def print_summary(files_map: dict[str, dict[str, Any]], top: int = 15) -> None:
+    total = len(files_map)
+    ok = sum(1 for v in files_map.values() if v.get("status") == "ok")
+    fail = sum(1 for v in files_map.values() if v.get("status") == "fail")
+    other = total - ok - fail
+    pct = (100.0 * ok / total) if total else 0.0
+    print(f"coverage: {ok}/{total} ok ( {pct:.1f}% )  fail={fail}  other={other}")
+    hist = node_histogram(files_map)
+    if hist:
+        print("failing files by NodeDumper node path at the failure position:")
+        for node, n in hist[:top]:
+            print(f"  {n:5d}  {node}")
 
 
 # --------------------------------------------------------------------------- #
@@ -383,24 +420,6 @@ def grammar_hash() -> str:
     return h.hexdigest()
 
 
-def status_counts(files_map: dict[str, dict[str, Any]]) -> dict[str, int]:
-    """Count files by status, returning a dict ordered with the canonical
-    statuses first (in `STATUS_ORDER`) and any unexpected statuses appended
-    in alphabetical order. Keys with count 0 are still included for the
-    canonical statuses so the breakdown line is shape-stable across runs."""
-    counts: dict[str, int] = {k: 0 for k in STATUS_ORDER}
-    for v in files_map.values():
-        s = v.get("status") or "unknown"
-        counts[s] = counts.get(s, 0) + 1
-    canonical = {k: counts[k] for k in STATUS_ORDER}
-    extras = {k: counts[k] for k in sorted(counts) if k not in STATUS_ORDER}
-    return {**canonical, **extras}
-
-
-def format_status_counts(counts: dict[str, int]) -> str:
-    return "  ".join(f"{k}={v}" for k, v in counts.items())
-
-
 def build_baseline(
     corpus_dir: Path,
     files: list[Path],
@@ -408,59 +427,34 @@ def build_baseline(
     parsers_url: str,
     timeout: float,
 ) -> dict[str, dict[str, Any]]:
-    session = requests.Session()
+    sessions = threading.local()
+
+    def one(p: Path) -> tuple[str, ParseResult]:
+        if not hasattr(sessions, "s"):
+            sessions.s = requests.Session()
+        rel = str(p.relative_to(corpus_dir)).replace("\\", "/")
+        res, _ = parse_file(sessions.s, frontphp_url, parsers_url, p, rel, timeout)
+        return rel, res
+
     out: dict[str, dict[str, Any]] = {}
     n = len(files)
     last_print = 0.0
-    for i, p in enumerate(files, start=1):
-        rel = str(p.relative_to(corpus_dir)).replace("\\", "/")
-        res, _ = parse_file(session, frontphp_url, parsers_url, p, rel, timeout)
+    pool = concurrent.futures.ThreadPoolExecutor(BASELINE_WORKERS)
+    for i, (rel, res) in enumerate(pool.map(one, files), start=1):
         out[rel] = res.to_baseline()
         now = time.monotonic()
         if now - last_print > 1.0 or i == n:
+            ok = sum(1 for v in out.values() if v["status"] == "ok")
+            fail = sum(1 for v in out.values() if v["status"] == "fail")
+            other = i - ok - fail
             sys.stdout.write(
-                f"\rbaseline: {i}/{n}  {format_status_counts(status_counts(out))}   "
+                f"\rbaseline: {i}/{n}  ok={ok}  fail={fail}  other={other}   "
             )
             sys.stdout.flush()
             last_print = now
+    pool.shutdown()
     sys.stdout.write("\n")
     return out
-
-
-def diagnose_one_non_grammar(
-    files_map: dict[str, dict[str, Any]],
-    corpus_dir: Path,
-    frontphp_url: str,
-    parsers_url: str,
-    timeout: float,
-) -> str | None:
-    """Find the first non-grammar-status file in the baseline, re-probe it
-    against frontphp + parsers right now, and return a short human-readable
-    diagnostic of the form
-
-        "<rel>: status=<status> -- <detail>"
-
-    Returns None if there are no non-grammar entries (or the file vanished
-    from disk since the baseline was built). Used when the loop has no
-    actionable failures because the entire corpus is stuck in a pre-grammar
-    bucket -- it tells the user *why*, instead of just printing a count."""
-    for rel in sorted(files_map):
-        info = files_map[rel]
-        if info.get("status") not in NON_GRAMMAR_STATUSES:
-            continue
-        # Prefer a previously-persisted detail (older baselines didn't carry
-        # one, but newer entries do via `ParseResult.to_baseline`).
-        cached_detail = info.get("detail")
-        if cached_detail:
-            return f"{rel}: status={info.get('status')} -- {cached_detail}"
-        abs_path = corpus_dir / rel
-        if not abs_path.is_file():
-            continue
-        session = requests.Session()
-        res, _ = parse_file(session, frontphp_url, parsers_url, abs_path, rel, timeout)
-        detail = res.detail or "(no detail)"
-        return f"{rel}: status={res.status} -- {detail}"
-    return None
 
 
 def load_baseline_or_none() -> dict[str, Any] | None:
@@ -502,31 +496,39 @@ def baseline_is_fresh(baseline: dict[str, Any], corpus_dir: Path) -> bool:
 
 
 def is_trivial_failure_location(info: dict[str, Any]) -> bool:
-    """A `(line=1, col=1)` failure means the parser bailed at the very
-    first token of the native AST. Empirically these iterations rarely
-    produce useful progress: the agent's context window starts at the
-    very beginning of the AST and the model can't reason about the
-    actual cause -- it tends to propose widenings unrelated to the real
-    failure, which then regress other files. Skip them in the picker so
-    iteration budget goes to files where the failure location actually
-    points at parser-grammar work."""
+    """A ( 1, 1 ) failure means the parser bailed at the first token of the
+    native AST ( or the error carried no location ); the window can't show
+    the cause."""
     return info.get("line_start") == 1 and info.get("col_start") == 1
 
 
 def failure_position_key(info: dict[str, Any]) -> tuple[int, int]:
-    """Lexicographic sort/comparison key for a fail location. Missing
-    components are treated as 0 so a None location does not crash the
-    comparison; in practice frontphp + parsers always return a complete
-    (line, col) for a `fail` status."""
+    """Sort/comparison key for a fail location : ( line, col ) into the
+    multi-line NodeDumper text."""
     line = info.get("line_start") or 0
     col = info.get("col_start") or 0
     return (line, col)
+
+
+def load_attempts() -> dict[str, int]:
+    try:
+        return json.loads(ATTEMPTS_PATH.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def save_attempts(attempts: dict[str, int]) -> None:
+    DEV_DIR.mkdir(parents=True, exist_ok=True)
+    ATTEMPTS_PATH.write_text(json.dumps(attempts, indent=2), encoding="utf-8")
 
 
 def pick_failure(
     files_map: dict[str, dict[str, Any]],
     strategy: str,
     rng: random.Random,
+    target_node: str | None,
+    attempts: dict[str, int] | None = None,
+    focus: str | None = None,
 ) -> str | None:
     failures = [
         rel
@@ -535,50 +537,39 @@ def pick_failure(
         and isinstance(info.get("col_start"), int)
         and isinstance(info.get("line_start"), int)
         and not is_trivial_failure_location(info)
+        and (target_node is None or info.get("node") == target_node)
+        and (attempts or {}).get(rel, 0) < MAX_ATTEMPTS_PER_FILE
+        and (focus is None or rel.startswith(focus.rstrip("/") + "/"))
     ]
     if not failures:
         return None
+    if strategy == "top-node":
+        # the biggest bucket first, its earliest offset within it
+        top = collections.Counter(files_map[rel].get("node") for rel in failures).most_common(1)[0][0]
+        failures = [rel for rel in failures if files_map[rel].get("node") == top]
+        strategy = "earliest"
     if strategy == "random":
         return rng.choice(failures)
+    if strategy == "earliest":
+        # the smallest native AST offset first : the shortest window to
+        # reason about, and usually the plainest instance of the node.
+        return min(failures, key=lambda rel: (failure_position_key(files_map[rel]), rel))
     return sorted(failures)[0]
 
 
-def context_window(
-    native: str,
-    line_start: int | None,
-    col_start: int | None,
-    radius: int,
-) -> str:
-    """Return a context slice around the failure location.
-
-    The PHP native AST is multi-line (NodeDumper indented tree) so we
-    compute a character offset that corresponds to (line_start, col_start)
-    -- 1-indexed -- and then take `radius` chars on each side, marking
-    the failure point with `<<<HERE line=L col=C>>>`."""
+def context_window(native: str, line: int | None, col_start: int | None, radius: int) -> str:
+    """Return `radius` chars on each side of the failure position of the
+    native AST, marking it with `<<<HERE line=L col=C>>>`."""
     if not native:
         return "<empty native ast>"
-    if not isinstance(line_start, int) or not isinstance(col_start, int) \
-            or line_start < 1 or col_start < 1:
+    offset = offset_of(native, line, col_start)
+    if offset is None:
         return native[: 2 * radius] + ("..." if len(native) > 2 * radius else "")
-
-    lines = native.splitlines(keepends=True)
-    if line_start > len(lines):
-        return native[-2 * radius:]
-
-    # Char offset of the first column of the failing line, then add (col-1).
-    offset = sum(len(line) for line in lines[: line_start - 1]) + (col_start - 1)
-    offset = max(0, min(offset, len(native)))
-
     lo = max(0, offset - radius)
     hi = min(len(native), offset + radius)
-    before = native[lo:offset]
-    after = native[offset:hi]
     leading = "..." if lo > 0 else ""
     trailing = "..." if hi < len(native) else ""
-    return (
-        f"{leading}{before}<<<HERE line={line_start} col={col_start}>>>"
-        f"{after}{trailing}"
-    )
+    return f"{leading}{native[lo:offset]}<<<HERE line={line} col={col_start}>>>{native[offset:hi]}{trailing}"
 
 
 # --------------------------------------------------------------------------- #
@@ -587,141 +578,131 @@ def context_window(
 
 
 SYSTEM_PROMPT = """\
-You are an expert Haskell + Happy/Alex grammar engineer working on
-dhscanner.1.parsers, which translates the native PHP AST emitted by
-`dhscanner.0.fronts/php` (a tiny PHP-CLI HTTP front that pipes
-nikic/PhpParser's NodeDumper output -- multi-line, indented) into the
-dhscanner AST.
+You are an expert Haskell + Happy/Alex grammar engineer working on the
+dhscanner parsers service, which translates the native PHP AST emitted by
+`dhscanner.service.fronts/php` into the dhscanner AST.
+
+The native AST is nikic/PhpParser's NodeDumper text : MULTI-LINE, indented
+4 spaces per level, every node a `Kind[line:col - line:col](` header, its
+sub-nodes as `key: value` lines, then a closing `)` line :
+
+    0: Stmt_Expression[3:1 - 3:12](
+        expr: Expr_Assign[3:1 - 3:11](
+            var: Expr_Variable[3:1 - 3:2](
+                name: x
+            )
+            expr: Scalar_Int[3:6 - 3:6](
+                value: 1
+            )
+        )
+    )
+
+  * lists are `array(` .. `)` with `0: `, `1: ` .. numbered items ( the
+    grammar's `arrayof(numbered(x))` / `possibly_empty_arrayof(..)` ).
+  * the location `[l:c - l:c]` is lexed into the `loc` token.
+  * modifiers are `flags: PUBLIC | STATIC (9)`, `flags: 0`.
+
+How PhpLexer.x tokenizes it :
+
+  * every node KIND and every KEY the grammar knows is a KEYWORD token
+    ( `Stmt_Property` -> 'Stmt_Property', `attrGroups` -> 'attrGroups' ).
+  * any other word is `ID` ( names, values ), numbers are `INT`.
+  * A name that happens to equal a keyword ( a variable named `name`,
+    `type`, `args`, `expr`, .. ) lexes as that keyword, so names are read
+    with `tokenID`, which accepts ID or the keyword alternatives listed
+    there. When you add a keyword that is also a plausible PHP name, add
+    it to `tokenID` too.
+  * A node kind or key the grammar does not know yet needs a NEW TOKEN,
+    wired in four places ( see how an existing kind, eg `Stmt_Property`,
+    is wired ) :
+
+       a. PhpLexer.x macro      : `@Stmt_Property = Stmt_Property`
+       b. PhpLexer.x rule       : `@Stmt_Property {lex' AlexRawToken_Stmt_Property}`
+       c. PhpLexer.x data ctor  : `     | AlexRawToken_Stmt_Property`
+       d. PhpParser.y %token    : `'Stmt_Property' { AlexTokenTag AlexRawToken_Stmt_Property _ }`
+
+     ( copy the exact spelling / spacing of the sibling you mirror ). Put
+     each new line next to a sibling so every old_string anchor is unique.
+     Before adding one, search the %token block : it may exist.
 
 Your job in this turn: propose ONE minimal, surgical patch that lets the
-parser advance past a specific (line, column) failure location on a
-specific input. The patch is allowed to touch ONLY:
+parser advance past a specific failure position on a specific input. The
+patch may touch ONLY:
 
-  - src/PhpParser.y               (the Happy grammar; action code is
-                                   currently kept inline, no separate
-                                   actions module has been split out yet)
+  - src/PhpParser.y          ( the Happy grammar, actions inline )
+  - src/PhpLexer.x           ( the Alex lexer )
 
 Rules of the road:
 
-  1. Native PHP ASTs are MULTI-LINE (unlike TypeScript native ASTs which
-     are single-line). The parser reports failure as a 1-indexed
-     (lineStart, colStart) pair into that text. Your patch is accepted
-     if and only if EVERY previously-passing corpus file still parses
-     AND every previously-failing file now passes OR fails at
-     (line, col) >= its previous (line, col) under LEXICOGRAPHIC
-     ordering (line first, column second), AND at least one file
-     strictly progresses. You will not see the rest of the corpus, only
-     the chosen failing file's window. Aim for a conservative, locally-
-     scoped change (widen one production, add one alternative, make one
-     symbol optional, etc.) -- not a refactor.
+  1. The parser reports failure as a 1-indexed ( line, column ) into the
+     native AST. Your patch is accepted iff EVERY previously-passing corpus
+     file still parses AND every previously-failing file now passes or
+     fails at a ( line, col ) >= its previous one ( lexicographic ), AND at
+     least one file strictly progresses. You only see the chosen file's
+     window. Aim for a conservative, locally-scoped change ( add one
+     production, add one alternative to `exp` / `stmt`, widen one list to
+     `possibly_empty_arrayof`, make one key `optional(..)` ), not a refactor.
 
-  2. The PHP grammar has NOT yet been through the Actions-module
-     cleanup that the TypeScript grammar is going through. Most rules
-     are still `snake_case` with their action code written inline in
-     `{ ... }` blocks. This is the current normal -- do NOT refactor
-     unrelated rules into camelCase or move actions out into a new
-     `PhpParserActions.hs`. Restrict your patch to the smallest set of
-     productions actually needed to clear the (line, col) failure.
+  2. Follow the style of the neighboring rules : actions are inline Haskell
+     building the dhscanner AST ( `Ast.ExpCall`, `Ast.StmtBlock`, .. ). Reuse
+     helpers already defined at the bottom of PhpParser.y ( search for
+     them : `callify`, `varify`, `expify`, .. ) rather than writing new
+     record builds. A new rule is named camelCase and gets a one-line
+     mapping comment right above it, either
+     `-- direct dhscanner subtree creation: Ast.<Constructor>` or
+     `-- instrumented as dhscanner Ast.<Constructor>`. New rules go below
+     the start rule.
 
-  3. Your output is structured JSON matching the GrammarPatch schema.
-     Each edit is (file, old_string, new_string). `old_string` MUST
+  3. Map to the dhscanner AST the way the neighbors do : same-shape
+     constructors directly, transparent wrappers return their inner
+     expression, otherwise an instrumented `Ast.ExpCall`. Keep data flow :
+     never drop a sub-expression a call or a variable could live in, keep
+     declaration NAMES ( function parameters are the user inputs ) and keep
+     function / method BODIES.
+
+  4. If you cannot see a clearly safe minimal edit, return `edits: []` and
+     explain in `rationale`. An empty patch beats a guess that regresses.
+
+  5. The module builds with `-Werror=missing-fields` : every record build
+     fills every field ; every `$i` you pass must exist in the production
+     ( count every symbol, including '(' ')' ':' and `loc` ).
+
+  6. Do NOT introduce anonymous lambdas ( `\\... -> ...` ). Use a named
+     top-level function with a type signature and one clause per case.
+
+  7. The dhscanner AST binary operators are exactly `Ast.EQ`, `Ast.NEQ`,
+     `Ast.PLUS`, `Ast.MINUS`, `Ast.TIMES`, `Ast.DIVIDE`, `Ast.PERCENT`.
+     Map any other operator to the nearest. Never write `Ast.AND`, `Ast.LT`.
+
+  8. ANY new shift/reduce or reduce/reduce conflict is a rejection. Every
+     node starts with `'Kind' loc '('`, so two rules for the same Kind must
+     differ in a later token ; a second rule identical up to an arbitrary
+     sub-node is a conflict : widen the existing rule instead ( a sum
+     nonterminal for the differing slot ).
+
+  9. Each edit is ( file, old_string, new_string ). `old_string` MUST
      appear EXACTLY ONCE in the current file content shown to you,
-     including whitespace. Prefer including 1-3 lines of surrounding
-     context to make `old_string` unique. To DELETE a section, set
-     `new_string` to "". To INSERT, choose an old_string that includes
-     an anchor line and have new_string repeat that anchor with the
-     insertion before/after it.
-
-  4. Reusable list/option helpers already defined in `PhpParser.y`
-     (use these before introducing new ones):
-
-         optional(a)
-         listof(a)
-         numbered(a)
-         ornull(a)
-         arrayof(a)
-         possibly_empty_arrayof(a)
-
-     A typical widening pattern is to swap `arrayof(X)` for
-     `possibly_empty_arrayof(X)` when the failure location shows the
-     parser tripping on an empty `array()`.
-
-  5. If you cannot see a clearly safe minimal edit, return `edits: []`
-     and explain in `rationale`. An empty patch is better than a guess
-     that risks regressing other files.
-
-  6. The project builds with `-Werror=missing-fields` and `-Werror`
-     (see dhscanner.cabal). Any new `Ast.<Constructor> { ... }`
-     record build you introduce MUST fill every required field of that
-     constructor. If you are unsure of the constructor's fields, prefer
-     a widening that reuses an existing action block (e.g. routing a
-     new shape through an existing rule) over writing a fresh one.
-
-  7. The project also builds with `-Werror=incomplete-uni-patterns`.
-     Your patches MUST NOT introduce anonymous lambdas (`\\... -> ...`)
-     at all -- not in `Data.List.map`, not in `fmap`, not in `foldr`,
-     not anywhere. Use a NAMED top-level function instead, defined in
-     the same file, with an explicit type signature, and (when its
-     scrutinee is a sum type) one clause per constructor. Pass that name
-     by reference to whatever higher-order combinator needs it.
-
-     In particular, if your scrutinee is one of the dhscanner sum types
-     (`Ast.Var`, `Ast.Exp`, `Ast.Stmt`, ...), every clause MUST cover
-     every constructor. Partial anonymous lambdas like
-     `\\(Ast.VarSimple ...) -> ...` mapped over a list of `Ast.Var` are
-     the single most common cause of build_failed iterations -- the
-     named-function rule above eliminates them by construction.
-
-  8. `PhpParser.y` imports `Ast` UNQUALIFIED at the top of the file
-     (unlike `TsParser.y`, which is mid-migration to a qualified
-     `import qualified Ast`). Use the existing local style: write
-     `Ast.StmtIf`, `Ast.ExpCall`, etc. for constructors that the file
-     already qualifies that way, and stay consistent with the rule you
-     are editing. Do not change the import header.
-
-  9. Unlike `TsParser.y`, `PhpParser.y` does NOT declare `%expect 0`,
-     so a new shift/reduce or reduce/reduce conflict will NOT fail
-     `cabal build`. That is NOT a license to introduce conflicts; the
-     strict-progress gate runs after the build and a conflict-induced
-     change of reductions on a previously-passing file will reject the
-     iteration as a regression. Treat conflicts as a real risk.
-
- 10. NEVER add a new token binding to `PhpParser.y`. The `%token` block
-     looks like
-
-         'foo' { AlexTokenTag AlexRawToken_foo _ }
-
-     and every `AlexRawToken_foo` constructor on the right-hand side is
-     defined in `src/PhpLexer.x` (which you are NOT allowed to edit).
-     PhpLexer.x carries three coupled pieces of plumbing per token --
-     the `@foo = foo` macro, the `@foo { lex' AlexRawToken_foo }` rule,
-     and the `| AlexRawToken_foo` constructor in the `AlexRawToken`
-     ADT. A `PhpParser.y`-only edit that introduces a new `'foo'`
-     binding will compile-error inside the Happy-generated
-     `PhpParser.hs` because the constructor doesn't exist.
-
-     If the failing window shows a node kind whose name is NOT already
-     a token in `PhpParser.y` (search the `%token` block for the
-     `AlexRawToken_` prefix), do NOT try to add one. Return `edits: []`
-     with a `rationale` that names the missing token(s) explicitly so a
-     human can wire them through PhpLexer.x first.
+     including whitespace. Include 1-3 lines of context to make it unique.
+     To INSERT, choose an anchor line as old_string and repeat it in
+     new_string with the insertion before/after it.
 """
-
 
 def build_user_prompt(
     failing_relpath: str,
-    location: dict[str, int],
+    line: int,
+    col: int,
+    node: str | None,
     native_window: str,
     full_native_len: int,
     parser_y_text: str,
-    agents_md_text: str,
+    lexer_x_text: str,
 ) -> str:
     return f"""\
 ## Failing file
 
-`{failing_relpath}` -- the parser fails at line {location.get('lineStart')}, \
-column {location.get('colStart')} of the multi-line native AST. Total native \
-AST length: {full_native_len} chars.
+`{failing_relpath}` -- the parser fails at line {line}, column {col} of the \
+native AST ( total length {full_native_len} chars ). NodeDumper node path \
+at the failure position: `{node or '?'}`.
 
 ### Native AST window around the failure
 
@@ -735,13 +716,10 @@ AST length: {full_native_len} chars.
 {parser_y_text}
 ```
 
-## Active conventions (from AGENTS.md, abbreviated -- note this doc was
-## written primarily for the TypeScript grammar; the PHP grammar is at
-## an earlier cleanup stage and the snake_case / inline-actions caveats
-## in the system prompt take precedence over anything in this doc.)
+## Current src/PhpLexer.x
 
-```markdown
-{agents_md_text}
+```alex
+{lexer_x_text}
 ```
 
 ## Task
@@ -801,6 +779,21 @@ def restore_snapshot(snap: dict[str, bytes]) -> None:
         (HERE / rel).write_bytes(content)
 
 
+def loose_unique_match(text: str, old: str) -> str | None:
+    """The exact text span `old` matches when runs of spaces may differ in
+    length, iff there is exactly one such span."""
+    # runs of spaces may differ in length, trailing whitespace and line
+    # endings may differ per line
+    lines = [line.rstrip(" \t\r") for line in old.split("\n")]
+    pattern = r"[ \t]*\r?\n".join(
+        " +".join(re.escape(part) for part in re.split(r" +", line)) for line in lines
+    )
+    hits = list(re.finditer(pattern, text))
+    if len(hits) != 1:
+        return None
+    return hits[0].group(0)
+
+
 def apply_edits(edits: list[dict[str, str]]) -> tuple[bool, str]:
     """Apply each edit in order. Returns (ok, reason)."""
     if not edits:
@@ -815,14 +808,25 @@ def apply_edits(edits: list[dict[str, str]]) -> tuple[bool, str]:
         p = HERE / rel
         if not p.is_file():
             return False, f"edit {i} target file does not exist: {rel}"
-        text = p.read_text(encoding="utf-8")
+        with p.open(encoding="utf-8", newline="") as fl:
+            text = fl.read()
+        if "\r\n" in text:
+            # a CRLF file : the model writes \n line breaks
+            old = old.replace("\r\n", "\n").replace("\n", "\r\n")
+            new = new.replace("\r\n", "\n").replace("\n", "\r\n")
         count = text.count(old)
+        if count == 0:
+            # the model often squeezes the column padding of aligned lines
+            loose = loose_unique_match(text, old)
+            if loose is not None:
+                old, count = loose, 1
         if count == 0:
             return False, f"edit {i} old_string not found in {rel}"
         if count > 1:
             return False, f"edit {i} old_string is not unique in {rel} ({count} matches)"
         text = text.replace(old, new, 1)
-        p.write_text(text, encoding="utf-8")
+        with p.open("w", encoding="utf-8", newline="") as fl:
+            fl.write(text)
     return True, ""
 
 
@@ -831,37 +835,41 @@ def apply_edits(edits: list[dict[str, str]]) -> tuple[bool, str]:
 # --------------------------------------------------------------------------- #
 
 
-def run_compose(args: list[str]) -> subprocess.CompletedProcess:
-    cmd = ["docker", "compose", "-f", str(HERE / "compose.yaml"), *args]
-    return subprocess.run(cmd, cwd=HERE, capture_output=True, text=True)
+def _compose_base_cmd(runner_root: Path) -> list[str]:
+    cmd: list[str] = ["docker", "compose"]
+    env_file = runner_root / ".env"
+    if env_file.is_file():
+        cmd += ["--env-file", str(env_file)]
+    for rel in RUNNER_COMPOSE_FILES:
+        cmd += ["-f", str(runner_root / rel)]
+    return cmd
 
 
-def docker_stop_parsers() -> None:
-    res = run_compose(["stop", PARSERS_SERVICE])
+def run_compose(runner_root: Path, args: list[str]) -> subprocess.CompletedProcess:
+    cmd = _compose_base_cmd(runner_root) + args
+    return subprocess.run(cmd, cwd=runner_root, capture_output=True, text=True)
+
+
+def docker_stop_parsers(runner_root: Path) -> None:
+    res = run_compose(runner_root, ["stop", PARSERS_SERVICE])
     if res.returncode != 0:
         raise SystemExit(
             f"docker compose stop {PARSERS_SERVICE} failed:\n{res.stderr}"
         )
 
 
-def docker_rebuild_parsers() -> None:
-    # NOTE: unlike the TypeScript loop, we do NOT call mk_parsers.py here.
-    # That script only regenerates the reserved-keyword block in
-    # TsParser.y; PhpParser.y has no such block / markers yet, so the call
-    # would be a no-op (and would actually raise SystemExit because the
-    # markers it looks for are absent from TsParser.y if someone deleted
-    # them -- belt-and-braces: just don't invoke it from this loop).
-    res = run_compose(["build", PARSERS_SERVICE])
+def docker_rebuild_parsers(runner_root: Path) -> None:
+    res = run_compose(runner_root, ["build", PARSERS_SERVICE])
     if res.returncode != 0:
         raise SystemExit(
             f"docker compose build {PARSERS_SERVICE} failed:\n"
-            f"{res.stdout[-2000:]}\n{res.stderr[-2000:]}"
+            f"{res.stdout[-3000:]}\n{res.stderr[-3000:]}"
         )
-
-    res = run_compose(["up", "-d", PARSERS_SERVICE])
+    # `--no-deps` : the fronts are stable across grammar iterations.
+    res = run_compose(runner_root, ["up", "-d", "--no-deps", PARSERS_SERVICE])
     if res.returncode != 0:
         raise SystemExit(
-            f"docker compose up -d {PARSERS_SERVICE} failed:\n{res.stderr}"
+            f"docker compose up -d --no-deps {PARSERS_SERVICE} failed:\n{res.stderr}"
         )
 
 
@@ -875,14 +883,12 @@ class ProgressVerdict:
     accepted: bool
     reason: str
     strict_improvements: list[tuple[str, str, str]]  # (file, before, after)
-    regressing_file: str | None = None      # rel-path of the offending file (if rejection was a regression)
-    regressing_detail: str | None = None    # short explanation of the regression for that file
+    regressing_file: str | None = None
+    regressing_detail: str | None = None
 
 
 def _fmt_pos(info: dict[str, Any]) -> str:
-    line = info.get("line_start")
-    col = info.get("col_start")
-    return f"line={line} col={col}"
+    return f"col={info.get('col_start')} ({info.get('node') or '?'})"
 
 
 def strict_progress(
@@ -890,47 +896,36 @@ def strict_progress(
     new: dict[str, dict[str, Any]],
 ) -> ProgressVerdict:
     improvements: list[tuple[str, str, str]] = []
-    common = set(old) & set(new)
-    for rel in sorted(common):
+    for rel in sorted(set(old) & set(new)):
         o = old[rel]
         n = new[rel]
         o_status = o.get("status")
         n_status = n.get("status")
 
-        # Non-grammar statuses (`frontphp_fail`, `transport_fail`) are
-        # treated as non-events by the gate, regardless of which side
-        # they appear on. They are typically network / container hiccups
-        # rather than grammar correctness signals, and gating on them
-        # would block otherwise-good iterations.
-        if o_status not in ("ok", "fail") or n_status not in ("ok", "fail"):
-            continue
-
         if o_status == "ok":
             if n_status != "ok":
-                detail = f"parsed before, now status=fail {_fmt_pos(n)}"
-                return ProgressVerdict(
-                    accepted=False,
-                    reason=f"regression: {rel} {detail}",
-                    strict_improvements=[],
-                    regressing_file=rel,
-                    regressing_detail=detail,
+                detail = (
+                    f"parsed before, now status={n_status}"
+                    + (f" {_fmt_pos(n)}" if n_status == "fail" else "")
                 )
+                return ProgressVerdict(False, f"regression: {rel} {detail}", [], rel, detail)
             continue
 
-        o_key = failure_position_key(o)
+        if o_status != "fail":
+            # frontphp / transport errors in the baseline: don't gate on them
+            continue
+
         if n_status == "ok":
             improvements.append((rel, f"fail@{_fmt_pos(o)}", "ok"))
             continue
+        if n_status != "fail":
+            detail = f"failed cleanly before, now status={n_status}"
+            return ProgressVerdict(False, f"regression: {rel} {detail}", [], rel, detail)
+        o_key = failure_position_key(o)
         n_key = failure_position_key(n)
         if n_key < o_key:
-            detail = f"fail (line,col) went {o_key} -> {n_key}"
-            return ProgressVerdict(
-                accepted=False,
-                reason=f"regression: {rel} {detail}",
-                strict_improvements=[],
-                regressing_file=rel,
-                regressing_detail=detail,
-            )
+            detail = f"fail ( line, col ) went {o_key} -> {n_key}"
+            return ProgressVerdict(False, f"regression: {rel} {detail}", [], rel, detail)
         if n_key > o_key:
             improvements.append((rel, f"fail@{_fmt_pos(o)}", f"fail@{_fmt_pos(n)}"))
 
@@ -960,101 +955,78 @@ def log_iteration(payload: dict[str, Any]) -> Path:
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(
         description=(
-            "Iterate one OpenAI-driven PHP grammar patch. Apply / build / regate "
+            "Iterate one OpenAI-driven PHP grammar patch. Apply / build "
             "failures auto-revert; regression-gate failures leave edits in "
             "place for post-mortem inspection."
         )
     )
-    ap.add_argument(
-        "--corpus",
-        type=Path,
-        default=DEFAULT_CORPUS_DIR,
-        help=f"corpus directory (default: {DEFAULT_CORPUS_DIR})",
-    )
-    ap.add_argument(
-        "--model",
-        default=os.environ.get("OPENAI_MODEL", DEFAULT_MODEL),
-        help=f"OpenAI model (default: {DEFAULT_MODEL} or $OPENAI_MODEL)",
-    )
-    ap.add_argument(
-        "--pick",
-        choices=["first", "random"],
-        default="first",
-        help="failure-picking strategy",
-    )
-    ap.add_argument(
-        "--reshuffle",
-        action="store_true",
-        help=(
-            "shorthand for --pick random with a non-deterministic seed. "
-            "Use when the loop appears stuck on the same failing file's "
-            "esoteric edge case to start from a different file's failure "
-            "this iteration."
-        ),
-    )
+    ap.add_argument("--corpus", type=Path, default=DEFAULT_CORPUS_DIR,
+                    required=DEFAULT_CORPUS_DIR is None,
+                    help="corpus directory (default: $PHP_CORPUS_DIR)")
+    ap.add_argument("--focus", default=None,
+                    help="pick failures only under this corpus subdirectory ( the gate still "
+                         "covers the whole corpus : grow one repo, keep the others )")
+    ap.add_argument("--model", default=os.environ.get("OPENAI_MODEL", DEFAULT_MODEL),
+                    help=f"OpenAI model (default: {DEFAULT_MODEL} or $OPENAI_MODEL)")
+    ap.add_argument("--pick", choices=["first", "random", "earliest", "top-node"], default="earliest",
+                    help="failure-picking strategy (default: earliest failure offset)")
+    ap.add_argument("--reshuffle", action="store_true",
+                    help="shorthand for --pick random with a non-deterministic seed")
     ap.add_argument("--seed", type=int, default=None, help="random seed")
-    ap.add_argument(
-        "--rebuild-baseline",
-        action="store_true",
-        help="ignore cached baseline and rebuild from scratch",
-    )
-    ap.add_argument(
-        "--context-radius",
-        type=int,
-        default=DEFAULT_CONTEXT_RADIUS,
-        help="chars before/after the failure offset to show the LLM",
-    )
-    ap.add_argument(
-        "--per-file-timeout",
-        type=float,
-        default=30.0,
-        help="HTTP timeout (seconds) per per-file frontphp/parsers call",
-    )
-    ap.add_argument(
-        "--openai-timeout",
-        type=float,
-        default=180.0,
-        help="OpenAI API call timeout (seconds)",
-    )
-    ap.add_argument(
-        "--frontphp-url",
-        default=os.environ.get("FRONTPHP_URL", "http://localhost:4002"),
-    )
-    ap.add_argument(
-        "--parsers-url",
-        default=os.environ.get("PARSERS_URL", "http://localhost:4001"),
-    )
-    ap.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="ask OpenAI but do not apply / rebuild / regate",
-    )
-    ap.add_argument(
-        "--post_mortem_show_native_ast_of",
-        type=Path,
-        default=None,
-        metavar="PATH",
-        help=(
-            "post-mortem one-shot: print the native AST of PATH via frontphp and exit. "
-            "Use after a 'regression failed on:' message to inspect what the parser saw "
-            "(skips OpenAI / parsers / corpus / baseline; only frontphp is contacted)."
-        ),
-    )
+    ap.add_argument("--target-node", default=None, metavar="NODE",
+                    help="only pick files failing on this NodeDumper node path (eg Stmt_ClassMethod/Param)")
+    ap.add_argument("--baseline-only", action="store_true",
+                    help="build / load the baseline, print coverage + node histogram, exit")
+    ap.add_argument("--rebuild-baseline", action="store_true",
+                    help="ignore cached baseline and rebuild from scratch")
+    ap.add_argument("--context-radius", type=int, default=DEFAULT_CONTEXT_RADIUS,
+                    help="chars before/after the failure offset to show the LLM")
+    ap.add_argument("--per-file-timeout", type=float, default=30.0,
+                    help="HTTP timeout (seconds) per frontphp/parsers call")
+    ap.add_argument("--openai-timeout", type=float, default=300.0,
+                    help="OpenAI API call timeout (seconds)")
+    ap.add_argument("--frontphp-url", default=os.environ.get("FRONTPHP_URL", "http://localhost:5010"))
+    ap.add_argument("--parsers-url", default=os.environ.get("PARSERS_URL", "http://localhost:4001"))
+    ap.add_argument("--runner-root", type=Path,
+                    default=Path(os.environ.get("RUNNER_ROOT", str(DEFAULT_RUNNER_ROOT))),
+                    help="dhscanner.runner working copy that owns compose/ (default: ../..)")
+    ap.add_argument("--revert-on-reject", action="store_true",
+                    help="on a gate rejection restore the snapshot and rebuild parsers "
+                         "( for unattended runs ; default leaves the edits for post-mortem )")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="ask OpenAI but do not apply / rebuild / regate")
+    ap.add_argument("--post_mortem_show_native_ast_of", type=Path, default=None, metavar="PATH",
+                    help="print the native AST of PATH via frontphp and exit")
     return ap.parse_args(argv)
 
 
-def maybe_load_dotenv() -> None:
+def maybe_load_dotenv(runner_root: Path) -> None:
+    """Load OPENAI_API_KEY from the runner-root `.env` ( else a local one ).
+    `override=True` : the file wins over a stale shell export."""
     try:
         from dotenv import load_dotenv  # type: ignore[import-untyped]
     except ImportError:
         return
-    load_dotenv(HERE / ".env")
+    for candidate in (runner_root / ".env", HERE / ".env"):
+        if candidate.is_file():
+            load_dotenv(candidate, override=True)
+            return
 
 
 def ensure_openai_key() -> None:
     if not os.environ.get("OPENAI_API_KEY"):
         raise SystemExit(
-            "OPENAI_API_KEY not set. Export it or place it in dhscanner.1.parsers/.env"
+            "OPENAI_API_KEY not set. Export it or place it in the runner-root .env"
+        )
+
+
+def ensure_runner_root(runner_root: Path) -> None:
+    missing = [rel for rel in RUNNER_COMPOSE_FILES if not (runner_root / rel).is_file()]
+    if missing:
+        raise SystemExit(
+            f"runner root {runner_root} is missing compose files:\n"
+            + "\n".join(f"  {rel}" for rel in missing)
+            + "\n\npass --runner-root <path-to-dhscanner.runner> or set RUNNER_ROOT."
         )
 
 
@@ -1062,54 +1034,57 @@ def read_text_safe(p: Path) -> str:
     return p.read_text(encoding="utf-8") if p.is_file() else ""
 
 
-def post_mortem_show_native_ast(
-    path: Path,
-    frontphp_url: str,
-    timeout: float,
-) -> int:
-    """Print the native AST of `path` (as produced by frontphp) and exit.
-
-    Used after a regression-rejected iteration to inspect what the parser
-    actually consumed for the offending file. Only frontphp is contacted;
-    the parsers container's state is irrelevant here.
-    """
+def post_mortem_show_native_ast(path: Path, frontphp_url: str, timeout: float) -> int:
     abs_path = path.resolve()
     if not abs_path.is_file():
         print(f"file not found: {abs_path}", file=sys.stderr)
         return 1
-    print(f"file:     {abs_path}", file=sys.stderr)
-    print(f"frontphp: {frontphp_url}", file=sys.stderr)
     try:
-        wait_for_frontphp_alive(frontphp_url, timeout=60)
+        wait_for_healthy(frontphp_url, timeout=60)
     except SystemExit as exc:
         print(str(exc), file=sys.stderr)
         return 1
-    session = requests.Session()
-    native, err = frontphp_native_ast(session, frontphp_url, abs_path, timeout)
+    native, err = frontphp_native_ast(requests.Session(), frontphp_url, abs_path, timeout)
     if native is None:
         print(f"frontphp failed: {err}", file=sys.stderr)
         return 1
     print(f"native AST length: {len(native)} chars", file=sys.stderr)
-    print("--- begin native AST ---", file=sys.stderr)
     print(native)
-    print("--- end native AST ---", file=sys.stderr)
     return 0
+
+
+def load_or_build_baseline(args: argparse.Namespace, corpus: list[Path]) -> dict[str, dict[str, Any]]:
+    cached = load_baseline_or_none() if not args.rebuild_baseline else None
+    if cached and baseline_is_fresh(cached, args.corpus):
+        corpus_rels = {str(p.relative_to(args.corpus)).replace("\\", "/") for p in corpus}
+        cached_files: dict[str, dict[str, Any]] = cached["files"]
+        files_map = {rel: info for rel, info in cached_files.items() if rel in corpus_rels}
+        missing = corpus_rels - set(files_map)
+        if not missing:
+            print("baseline: cached")
+            return files_map
+        print(f"baseline: cache misses {len(missing)} corpus file(s), rebuilding...")
+    else:
+        print("baseline: rebuilding...")
+    files_map = build_baseline(
+        args.corpus, corpus, args.frontphp_url, args.parsers_url, args.per_file_timeout
+    )
+    save_baseline(args.corpus, files_map)
+    return files_map
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    maybe_load_dotenv()
+    maybe_load_dotenv(args.runner_root)
 
-    # Post-mortem one-shot: show the native AST of a specific file and exit.
-    # Skips everything else (no corpus, no baseline, no parsers, no OpenAI).
     if args.post_mortem_show_native_ast_of is not None:
         return post_mortem_show_native_ast(
-            args.post_mortem_show_native_ast_of,
-            args.frontphp_url,
-            args.per_file_timeout,
+            args.post_mortem_show_native_ast_of, args.frontphp_url, args.per_file_timeout
         )
 
-    ensure_openai_key()
+    if not args.baseline_only:
+        ensure_openai_key()
+    ensure_runner_root(args.runner_root)
 
     rng = random.Random(args.seed)
 
@@ -1119,137 +1094,36 @@ def main(argv: list[str] | None = None) -> int:
     print(f"corpus: {len(corpus)} files under {args.corpus}")
 
     print("checking frontphp and parsers health...")
-    wait_for_frontphp_alive(args.frontphp_url, timeout=60)
-    wait_for_healthy(args.parsers_url, timeout=30)
+    wait_for_healthy(args.frontphp_url, timeout=60)
+    wait_for_healthy(args.parsers_url, timeout=60)
 
-    cached = load_baseline_or_none() if not args.rebuild_baseline else None
-    if cached and baseline_is_fresh(cached, args.corpus):
-        # Trim cached entries against the current corpus filter -- this lets
-        # filter changes take effect without forcing a full
-        # --rebuild-baseline.
-        corpus_rels = {
-            str(p.relative_to(args.corpus)).replace("\\", "/") for p in corpus
-        }
-        cached_files: dict[str, dict[str, Any]] = cached["files"]
-        files_map = {
-            rel: info for rel, info in cached_files.items() if rel in corpus_rels
-        }
-        dropped = len(cached_files) - len(files_map)
-        suffix = f" (dropped {dropped} no-longer-in-corpus)" if dropped else ""
-        print(
-            f"baseline: cached  total={len(files_map)}  "
-            f"{format_status_counts(status_counts(files_map))}{suffix}"
-        )
-    else:
-        print("baseline: rebuilding...")
-        files_map = build_baseline(
-            args.corpus, corpus, args.frontphp_url, args.parsers_url, args.per_file_timeout
-        )
-        save_baseline(args.corpus, files_map)
+    files_map = load_or_build_baseline(args, corpus)
+    print_summary(files_map)
+    if args.baseline_only:
+        return 0
 
     pick_strategy = "random" if args.reshuffle else args.pick
-    chosen = pick_failure(files_map, pick_strategy, rng)
+    attempts = load_attempts()
+    chosen = pick_failure(files_map, pick_strategy, rng, args.target_node, attempts, args.focus)
     if chosen is None:
-        counts = status_counts(files_map)
-        total_failures = counts.get("fail", 0)
-        trivial_failures = sum(
-            1
-            for v in files_map.values()
-            if v.get("status") == "fail" and is_trivial_failure_location(v)
-        )
-        actionable = total_failures - trivial_failures
-        non_grammar_total = sum(counts.get(s, 0) for s in NON_GRAMMAR_STATUSES)
-        ok_total = counts.get("ok", 0)
-
-        # Disambiguate the three "no actionable failure" cases. The
-        # dangerous one is the third: the loop has nothing to fix not
-        # because the grammar is great, but because every file errored
-        # before the grammar saw it. Surface that loudly with a sample
-        # diagnostic so the user knows it's a pipeline problem, not a
-        # 100% coverage celebration.
-        if total_failures == 0 and non_grammar_total == 0 and ok_total > 0:
-            print("no failures in baseline -- nothing to do.")
-            return 0
-
-        if total_failures > 0:
-            print(
-                f"no actionable failures in baseline -- "
-                f"{trivial_failures} remaining failure(s) are at "
-                f"(line=1,col=1) and currently skipped by the picker; "
-                f"{actionable} other failure(s) qualified."
-            )
-            return 0
-
-        # Third case: no grammar failures, no successes worth speaking of,
-        # everything ended up in a non-grammar status bucket. This means
-        # the frontphp + parsers + transport pipeline isn't working end
-        # to end, not that the PHP grammar is parsing everything. Print
-        # a clear diagnostic plus a sample so the user can act on it.
-        print()
-        print(
-            "no grammar-level failures in baseline, but only because the "
-            "pre-grammar pipeline never produced a usable native AST for any "
-            "file. The loop has nothing to fix in PhpParser.y until this is "
-            "resolved."
-        )
-        print(
-            f"  ok={ok_total}  fail={total_failures}  "
-            f"non-grammar={non_grammar_total}  (status breakdown: "
-            f"{format_status_counts(counts)})"
-        )
-        print()
-        print("status meanings:")
-        print(
-            "  frontphp_fail   -- frontphp (Laravel) refused / timed out, "
-            "or nikic/PhpParser returned its 'ERROR' sentinel for that file."
-        )
-        print(
-            "  transport_fail  -- request to parsers (port 4001) failed: "
-            "non-200, JSON decode error, or connection refused."
-        )
-        print("re-probing one such file now to surface the actual error...")
-        diagnostic = diagnose_one_non_grammar(
-            files_map,
-            args.corpus,
-            args.frontphp_url,
-            args.parsers_url,
-            args.per_file_timeout,
-        )
-        if diagnostic:
-            print(f"  sample: {diagnostic}")
-        print()
-        print("suggested next steps:")
-        print("  1. confirm both services are up:")
-        print(
-            "       docker compose -f dhscanner.1.parsers/compose.yaml ps"
-        )
-        print("  2. inspect one file end-to-end via the post-mortem path:")
-        sample_abs = (args.corpus / sorted(files_map)[0]).resolve() if files_map else None
-        if sample_abs is not None:
-            print(
-                f'       python "{HERE / "php_agent_loop.py"}" '
-                f'--post_mortem_show_native_ast_of "{sample_abs}"'
-            )
-        print(
-            "  3. once frontphp + parsers are healthy, re-run with "
-            "--rebuild-baseline to discard the all-failed cached baseline."
-        )
-        return 1
+        scope = f" on node {args.target_node}" if args.target_node else ""
+        print(f"no actionable failures{scope} in baseline -- nothing to do.")
+        return 0
 
     chosen_abs = args.corpus / chosen
     chosen_info = files_map[chosen]
-    line = chosen_info.get("line_start")
     col = chosen_info.get("col_start")
+    line = chosen_info.get("line_start")
+    node = chosen_info.get("node")
 
-    # 7.a chosen failed file
     print(f"chosen failed file: {chosen}")
-    # 7.b location of failure
-    print(f"location of failure: line={line} col={col}")
+    if not args.dry_run:
+        attempts[chosen] = attempts.get(chosen, 0) + 1
+        save_attempts(attempts)
+    print(f"location of failure: line={line} col={col} node={node}")
 
-    # 7.c window around failure (the native ast)
-    session = requests.Session()
     native, ferr = frontphp_native_ast(
-        session, args.frontphp_url, chosen_abs, args.per_file_timeout
+        requests.Session(), args.frontphp_url, chosen_abs, args.per_file_timeout
     )
     if native is None:
         print(f"could not re-fetch native AST for chosen file: {ferr}")
@@ -1258,16 +1132,15 @@ def main(argv: list[str] | None = None) -> int:
     print("window before/after the failed location (native ast):")
     print(window)
 
-    parser_y_text = read_text_safe(SRC_DIR / "PhpParser.y")
-    agents_md_text = read_text_safe(HERE / "AGENTS.md")
-
     user_prompt = build_user_prompt(
         chosen,
-        {"lineStart": line or 1, "colStart": col or 1},
+        line or 1,
+        col or 1,
+        node,
         window,
         len(native),
-        parser_y_text,
-        agents_md_text,
+        read_text_safe(SRC_DIR / "PhpParser.y"),
+        read_text_safe(SRC_DIR / "PhpLexer.x"),
     )
 
     print(f"asking {args.model} for a grammar patch...")
@@ -1279,33 +1152,24 @@ def main(argv: list[str] | None = None) -> int:
 
     rationale = patch.get("rationale", "")
     edits = patch.get("edits", []) or []
+    base_log = {
+        "chosen": chosen,
+        "location": {"line": line, "col": col, "node": node},
+        "rationale": rationale,
+        "edits": edits,
+    }
 
-    # 7.d found parser adjustment
     print(f"found parser adjustment: {rationale}")
     if not edits:
         print("(model returned no edits; aborting)")
-        log_iteration(
-            {
-                "chosen": chosen,
-                "location": {"line": line, "col": col},
-                "rationale": rationale,
-                "edits": [],
-                "verdict": "no_edits",
-            }
-        )
+        log_iteration({**base_log, "verdict": "no_edits"})
         return 1
 
     if args.dry_run:
         print("dry-run: would apply", len(edits), "edit(s); skipping rebuild.")
-        log_iteration(
-            {
-                "chosen": chosen,
-                "location": {"line": line, "col": col},
-                "rationale": rationale,
-                "edits": edits,
-                "verdict": "dry_run",
-            }
-        )
+        for e in edits:
+            print(f"--- {e['file']}\n-{e['old_string']}\n+{e['new_string']}")
+        log_iteration({**base_log, "verdict": "dry_run"})
         return 0
 
     snap = snapshot_editables()
@@ -1317,48 +1181,30 @@ def main(argv: list[str] | None = None) -> int:
     if not ok:
         restore_snapshot(snap)
         print(f"could not apply edits: {reason}")
-        log_iteration(
-            {
-                "chosen": chosen,
-                "location": {"line": line, "col": col},
-                "rationale": rationale,
-                "edits": edits,
-                "verdict": f"apply_failed: {reason}",
-            }
-        )
+        log_iteration({**base_log, "verdict": f"apply_failed: {reason}"})
         return 1
 
-    # 7.e stopping container
     print("stopping container ......")
     try:
-        docker_stop_parsers()
+        docker_stop_parsers(args.runner_root)
     except SystemExit as exc:
         restore_snapshot(snap)
         print(str(exc))
         return 1
 
-    # 7.f rebuilding
     print("rebuilding ......")
     try:
-        docker_rebuild_parsers()
+        docker_rebuild_parsers(args.runner_root)
         wait_for_healthy(args.parsers_url, timeout=HEALTHCHECK_TIMEOUT_S)
     except SystemExit as exc:
         restore_snapshot(snap)
-        # Best-effort: bring the previous container back up.
-        run_compose(["up", "-d", PARSERS_SERVICE])
         print(str(exc))
-        log_iteration(
-            {
-                "chosen": chosen,
-                "location": {"line": line, "col": col},
-                "rationale": rationale,
-                "edits": edits,
-                "verdict": "build_failed",
-            }
-        )
+        log_iteration({**base_log, "verdict": "build_failed", "build_log": str(exc)[-4000:]})
+        # bring the previous grammar back up so the next iteration starts clean
+        print("restoring previous grammar container ......")
+        docker_rebuild_parsers(args.runner_root)
         return 1
 
-    # 7.g retrying (re-parse the entire corpus against the new container)
     print("retrying .....")
     new_files_map = build_baseline(
         args.corpus, corpus, args.frontphp_url, args.parsers_url, args.per_file_timeout
@@ -1367,14 +1213,20 @@ def main(argv: list[str] | None = None) -> int:
     verdict = strict_progress(files_map, new_files_map)
     log_iteration(
         {
-            "chosen": chosen,
-            "location": {"line": line, "col": col},
-            "rationale": rationale,
-            "edits": edits,
+            **base_log,
             "verdict": "accepted" if verdict.accepted else f"rejected: {verdict.reason}",
             "strict_improvements": verdict.strict_improvements,
         }
     )
+
+    if not verdict.accepted and args.revert_on_reject:
+        print(f"REJECTED: {verdict.reason}")
+        print("reverting the grammar and rebuilding parsers ......")
+        restore_snapshot(snap)
+        docker_stop_parsers(args.runner_root)
+        docker_rebuild_parsers(args.runner_root)
+        wait_for_healthy(args.parsers_url, timeout=HEALTHCHECK_TIMEOUT_S)
+        return 1
 
     if not verdict.accepted:
         if verdict.regressing_file is not None:
@@ -1384,16 +1236,14 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"reason: {verdict.regressing_detail}")
             print()
             print("inspect its native AST with:")
-            script_invocation = f'python "{HERE / "php_agent_loop.py"}"'
-            print(
-                f'    {script_invocation} --post_mortem_show_native_ast_of "{regressing_abs}"'
-            )
+            print(f'    python "{HERE / "php_agent_loop.py"}" '
+                  f'--post_mortem_show_native_ast_of "{regressing_abs}"')
         else:
             print(f"REJECTED: {verdict.reason}")
         print()
         print("(grammar edits left in place; parsers container is running the rejected grammar.")
-        print(" to manually revert: restore src/PhpParser.y from .dev/php-snapshot/,")
-        print(" then `docker compose build parsers && docker compose up -d parsers`.)")
+        print(" to manually revert: restore src/PhpParser.y + src/PhpLexer.x from")
+        print(" .dev/php-snapshot/, then re-run the compose build + up chain for `parsers`.)")
         return 1
 
     print(f"ACCEPTED: {verdict.reason}")
@@ -1403,6 +1253,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"  ... and {len(verdict.strict_improvements) - 10} more")
 
     save_baseline(args.corpus, new_files_map)
+    save_attempts({})
+    print_summary(new_files_map)
     return 0
 
 

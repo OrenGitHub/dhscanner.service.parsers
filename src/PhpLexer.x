@@ -262,6 +262,10 @@ import qualified Ast
 @Stmt_Declare = Stmt_Declare
 @DeclareItem = DeclareItem
 @declares = declares
+@Stmt_Const = Stmt_Const
+@Expr_Yield = Expr_Yield
+@Expr_YieldFrom = Expr_YieldFrom
+@VariadicPlaceholder = VariadicPlaceholder
 -- last keywords first part
 
 -- ************
@@ -528,6 +532,10 @@ tokens :-
 @Stmt_Declare {lex' AlexRawToken_Stmt_Declare}
 @DeclareItem {lex' AlexRawToken_DeclareItem}
 @declares {lex' AlexRawToken_declares}
+@Stmt_Const {lex' AlexRawToken_Stmt_Const}
+@Expr_Yield {lex' AlexRawToken_Expr_Yield}
+@Expr_YieldFrom {lex' AlexRawToken_Expr_YieldFrom}
+@VariadicPlaceholder {lex' AlexRawToken_VariadicPlaceholder}
 -- last keywords second part
 
 -- ***************************
@@ -838,6 +846,10 @@ data AlexRawToken
      | AlexRawToken_Stmt_Declare
      | AlexRawToken_DeclareItem
      | AlexRawToken_declares
+     | AlexRawToken_Stmt_Const
+     | AlexRawToken_Expr_Yield
+     | AlexRawToken_Expr_YieldFrom
+     | AlexRawToken_VariadicPlaceholder
      -- last keywords third part
 
      | AlexRawToken_COLON           -- ^ Punctuation __:__
